@@ -19,7 +19,7 @@ import {
 import {
   getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
   collection, addDoc, getDocs, query, orderBy, onSnapshot,
-  serverTimestamp, where, arrayUnion, arrayRemove
+  serverTimestamp, where, arrayUnion, arrayRemove, Timestamp
 } from 'firebase/firestore';
 
 import { firebaseConfig } from './firebase-config.js';
@@ -64,6 +64,8 @@ async function firestoreWithRetry(operation, maxRetries = 10) {
   }
   throw lastErr;
 }
+let usersUnsub = null;
+let vacationCheckInterval = null;
 let reportsUnsub = null;
 let invitesUnsub = null;
 let cachedUsers = [];
@@ -270,6 +272,7 @@ function canEditUser(me, target) {
 function canWarnAwardReset(me, target) {
   if (!me || !target) return false;
   if (me.uid === target.uid) return false;
+  if (target.rank === 'Гражданский') return false;
 
   // Правительство и Администратор — только смотрят, не взаимодействуют
   if (['Правительство', 'Администратор'].includes(me.rank)) return false;
@@ -279,8 +282,18 @@ function canWarnAwardReset(me, target) {
     return target.rank === 'Агент ОБН';
   }
 
-  // Остальные — все, кто ниже
-  return lvl(me.rank) > lvl(target.rank);
+  // Полковник — только младшие 3 ранга (как в canUpdateUser в правилах)
+  if (me.rank === 'Полковник') {
+    return ['Рядовой', 'Капрал', 'Сержант'].includes(target.rank);
+  }
+
+  // Генерал / Губернатор / РП-Куратор / Старший администратор — все ниже себя
+  if (['Генерал полиции','Губернатор','РП-Куратор','Старший администратор'].includes(me.rank)) {
+    return lvl(me.rank) > lvl(target.rank);
+  }
+
+  // Остальные роли по правилам не могут менять чужие профили
+  return false;
 }
 
 // ===== НАЙМ И УВОЛЬНЕНИЕ =====
@@ -342,6 +355,12 @@ function canFireUser(me, target) {
 // Какие роли может выдавать me
 function rolesIAssign(me) {
   if (!me) return [];
+
+  // Роли, которые по правилам (canUpdateUser) не могут менять чужие профили:
+  // Правительство (только просмотр) и весь средний состав
+  if (!['Старший администратор','Генерал полиции','Губернатор','Администратор','РП-Куратор','Полковник','Руководитель ОБН'].includes(me.rank)) {
+    return [];
+  }
 
   // Старший администратор — все роли кроме своей (включая Гражданского)
   if (me.rank === 'Старший администратор') {
@@ -1339,6 +1358,7 @@ async function doRegister() {
   err.textContent = '';
 
   if (nick.length < 3) return err.textContent = 'Имя минимум 3 символа';
+  if (nick.length > 40) return err.textContent = 'Имя максимум 40 символов';
   if (!/^[А-Яа-яЁёA-Za-z0-9_\s-]+$/.test(nick)) {
     return err.textContent = 'Можно использовать буквы, цифры, пробел, _ и -';
   }
@@ -1355,23 +1375,16 @@ async function doRegister() {
     // 1. Создаём аккаунт в Auth
     cred = await createUserWithEmailAndPassword(auth, nickToEmail(nick), pass);
 
-    // 2. Получаем список юзеров (с ретраем на случай задержки токена)
-    const all = await firestoreWithRetry(() => getDocs(collection(db,'users')));
-
-    let assignedRole = 'Гражданский';
-    let inviteUsedId = null;
+    // 2. Если указан код приглашения — проверяем его
+    //    (код = ID документа в коллекции invites, читаем точечно через getDoc)
+    let inviteCode = null;
     let inviteCurrent = null;
 
-    if (all.size === 0) {
-      assignedRole = 'Старший администратор';
-    } else if (code) {
-      const invSnap = await firestoreWithRetry(() => 
-        getDocs(query(collection(db,'invites'), where('code','==',code)))
-      );
-      if (invSnap.empty) throw new Error('Неверный код приглашения');
+    if (code) {
+      const invSnap = await firestoreWithRetry(() => getDoc(doc(db, 'invites', code)));
+      if (!invSnap.exists()) throw new Error('Неверный код приглашения');
 
-      const invDoc = invSnap.docs[0];
-      const inv = invDoc.data();
+      const inv = invSnap.data();
 
       if (inv.expiresAt && new Date(inv.expiresAt) < new Date()) {
         throw new Error('Код приглашения истёк');
@@ -1383,21 +1396,20 @@ async function doRegister() {
         throw new Error('Код приглашения исчерпан');
       }
 
-      const usedByArr = inv.usedBy || [];
-      if (usedByArr.includes(cred.user.uid)) {
+      if ((inv.usedBy || []).includes(cred.user.uid)) {
         throw new Error('Ты уже использовал этот код');
       }
 
-      assignedRole = inv.role;
-      inviteUsedId = invDoc.id;
+      inviteCode = code;
       inviteCurrent = inv;
     }
 
-    // 3. Создаём профиль в Firestore
-    await firestoreWithRetry(() => 
+    // 3. Создаём профиль в Firestore.
+    //    Всегда «Гражданский»: роль выдаёт руководство кнопкой «✓ Принять» в Кадрах.
+    await firestoreWithRetry(() =>
       setDoc(doc(db,'users',cred.user.uid), {
         nickname: nick,
-        rank: assignedRole,
+        rank: 'Гражданский',
         status: 'active',
         warnings: [],
         createdAt: serverTimestamp(),
@@ -1405,18 +1417,18 @@ async function doRegister() {
       })
     );
 
-    // 4. Помечаем инвайт использованным
-    if (inviteUsedId && inviteCurrent) {
-      const oldUsedBy = inviteCurrent.usedBy || [];
-      const oldCount = inviteCurrent.usedCount || 0;
-      await firestoreWithRetry(() => 
-        updateDoc(doc(db,'invites',inviteUsedId), {
-          usedBy: [...oldUsedBy, cred.user.uid],
-          usedByNicks: [...(inviteCurrent.usedByNicks || []), nick],
-          usedCount: oldCount + 1,
+    // 4. Помечаем инвайт использованным (если не вышло — регистрация не откатывается)
+    if (inviteCode && inviteCurrent) {
+      try {
+        await updateDoc(doc(db,'invites',inviteCode), {
+          usedBy: arrayUnion(cred.user.uid),
+          usedByNicks: arrayUnion(nick),
+          usedCount: (inviteCurrent.usedCount || 0) + 1,
           usedAt: serverTimestamp()
-        })
-      );
+        });
+      } catch (invErr) {
+        console.warn('Не удалось отметить приглашение использованным:', invErr);
+      }
     }
   } catch (e) {
     console.error(e);
@@ -1481,7 +1493,8 @@ async function loadProfile(uid) {
 
 /* ==================== РЕАЛТАЙМ ==================== */
 function subscribeUsers() {
-  onSnapshot(
+  if (usersUnsub) usersUnsub();
+  usersUnsub = onSnapshot(
     collection(db,'users'),
     snap => {
       cachedUsers = [];
@@ -1581,8 +1594,15 @@ function subscribePromotionConfig() {
 
 function subscribeTestResults() {
   if (testResultsUnsub) testResultsUnsub();
+  // Правила Firestore: все результаты видят только Майор+ (level >= 10),
+  // остальные — только свои (иначе запрос всей коллекции отклоняется правилами).
+  // Без orderBy — сортировка идёт на клиенте, композитный индекс не нужен.
+  const canSeeAll = currentProfile && lvl(currentProfile.rank) >= 10;
+  const q = canSeeAll
+    ? query(collection(db,'testResults'))
+    : query(collection(db,'testResults'), where('userId','==',currentUser.uid));
   testResultsUnsub = onSnapshot(
-    query(collection(db,'testResults'), orderBy('finishedAt','desc')),
+    q,
     snap => {
       cachedTestResults = [];
       snap.forEach(d => cachedTestResults.push({ id: d.id, ...d.data() }));
@@ -1675,8 +1695,9 @@ async function deleteReport(id) {
 async function saveUserRole(uid, newRole) {
   const target = cachedUsers.find(u => u.uid === uid);
   if (!target) return;
-  if (lvl(newRole) >= lvl(currentProfile.rank) && !isAdmin(currentProfile)) {
-    return toast('Нельзя выдать роль выше или равную своей','err');
+  // Проверка по полной матрице ролей (как в правилах Firestore)
+  if (!rolesIAssign(currentProfile).includes(newRole)) {
+    return toast('Нельзя выдать эту роль', 'err');
   }
   if (target.rank === newRole) return;
 
@@ -1688,11 +1709,31 @@ async function saveUserRole(uid, newRole) {
     at: new Date().toISOString()
   };
 
-  await updateDoc(doc(db,'users',uid), {
+  const update = {
     rank: newRole,
     rankHistory: [...(target.rankHistory || []), historyEntry]
-  });
-  toast('Роль обновлена: ' + newRole);
+  };
+
+  // Перевод в Гражданские = увольнение: уведомление + сброс статуса
+  // (Гражданского в селекте может выставить только Старший администратор)
+  if (newRole === 'Гражданский') {
+    update.status = 'active';
+    update.firedInfo = {
+      by: currentProfile.nickname,
+      byRank: currentProfile.rank,
+      at: new Date().toISOString(),
+      reason: 'Снятие с должности'
+    };
+    update.firedAcknowledged = false;
+  }
+
+  try {
+    await updateDoc(doc(db,'users',uid), update);
+    toast('Роль обновлена: ' + newRole);
+  } catch (e) {
+    console.error(e);
+    toast('Не удалось изменить роль: ' + (e.code === 'permission-denied' ? 'нет прав' : (e.message || 'ошибка')), 'err');
+  }
 }
 
 /* ==================== НАЙМ И УВОЛЬНЕНИЕ ==================== */
@@ -2394,27 +2435,38 @@ function createInvite() {
       const maxUses = parseInt(overlay.querySelector('#inv-maxuses').value, 10);
 
       if (!ROLES[role]) return toast('Неверная роль', 'err');
+      if (!availableRoles.includes(role)) return toast('Ты не можешь выдать приглашение на эту роль', 'err');
       if (!hours || hours < 1) return toast('Срок минимум 1 час', 'err');
+      if (hours > 168) return toast('Срок максимум 168 часов (7 дней)', 'err');
       if (!maxUses || maxUses < 1) return toast('Минимум 1 использование', 'err');
+      if (maxUses > 50) return toast('Максимум 50 использований', 'err');
 
       const code = genCode();
       const expiresAt = new Date(Date.now() + hours * 3600 * 1000);
 
-      await addDoc(collection(db,'invites'), {
-        code,
-        role,
-        expiresAt: expiresAt.toISOString(),
-        maxUses,
-        usedCount: 0,
-        usedBy: [],
-        createdBy: currentUser.uid,
-        createdByNick: currentProfile.nickname,
-        createdByRank: currentProfile.rank,
-        createdAt: serverTimestamp()
-      });
-
-      close();
-      toast('Код создан: ' + code);
+      try {
+        // Код = ID документа: при регистрации его можно прочитать точечно (getDoc),
+        // не открывая список всех приглашений
+        await setDoc(doc(db, 'invites', code), {
+          code,
+          role,
+          expiresAt: expiresAt.toISOString(),
+          expiresAtTs: Timestamp.fromDate(expiresAt),
+          maxUses,
+          usedCount: 0,
+          usedBy: [],
+          usedByNicks: [],
+          createdBy: currentUser.uid,
+          createdByNick: currentProfile.nickname,
+          createdByRank: currentProfile.rank,
+          createdAt: serverTimestamp()
+        });
+        close();
+        toast('Код создан: ' + code);
+      } catch (e) {
+        console.error(e);
+        toast('Не удалось создать приглашение: ' + (e.code === 'permission-denied' ? 'нет прав' : (e.message || 'ошибка')), 'err');
+      }
     };
   });
 }
@@ -2433,7 +2485,7 @@ function subscribeDetentions() {
     snap => {
       cachedDetentions = [];
       snap.forEach(d => cachedDetentions.push({ id: d.id, ...d.data() }));
-      if (location.hash === '#/detentions') render();
+      if (location.hash.startsWith('#/registry/detentions')) render();
     },
     err => {
       if (err?.code === 'permission-denied') return;
@@ -2449,7 +2501,7 @@ function subscribeFines() {
     snap => {
       cachedFines = [];
       snap.forEach(d => cachedFines.push({ id: d.id, ...d.data() }));
-      if (location.hash === '#/fines') render();
+      if (location.hash.startsWith('#/registry/fines')) render();
     },
     err => {
       if (err?.code === 'permission-denied') return;
@@ -2512,7 +2564,7 @@ function updateLawResults(inputId, resultsId, stateKey) {
 
   const current = stateKey === 'detentions' ? selectedArticles : selectedArticlesFine;
   const matches = LAWS.filter(l => {
-    if (current.some(a => a.code === l.code)) return false;
+    if (current.some(a => lawKey(a) === lawKey(l))) return false;
     // Фильтр по типу
     if (filter !== 'all' && l.codeType !== filter) return false;
     return l.code.toLowerCase().includes(q) ||
@@ -2531,7 +2583,7 @@ function updateLawResults(inputId, resultsId, stateKey) {
   }
 
   box.innerHTML = matches.map(l => `
-    <div class="law-row" data-add="${l.code}">
+    <div class="law-row" data-add="${escapeHtml(lawKey(l))}">
       <button type="button" class="law-btn add" title="Добавить">+</button>
       <span class="law-code">${escapeHtml(l.code)}</span>
       <span class="law-type">${escapeHtml(l.codeType)}</span>
@@ -2559,18 +2611,23 @@ function updateLawResults(inputId, resultsId, stateKey) {
   });
 }
 
-function addLawToSelection(code, stateKey) {
-  const law = LAWS.find(l => l.code === code);
+// Уникальный ключ статьи: один и тот же номер встречается в разных кодексах (УК/АК/ДК)
+function lawKey(l) {
+  return `${l.codeType}||${l.code}`;
+}
+
+function addLawToSelection(key, stateKey) {
+  const law = LAWS.find(l => lawKey(l) === key);
   if (!law) return;
   const arr = stateKey === 'detentions' ? selectedArticles : selectedArticlesFine;
-  if (arr.some(a => a.code === code)) return;
+  if (arr.some(a => lawKey(a) === key)) return;
   arr.push(law);
   refreshLawSelection(stateKey);
 }
 
-function removeLawFromSelection(code, stateKey) {
+function removeLawFromSelection(key, stateKey) {
   const arr = stateKey === 'detentions' ? selectedArticles : selectedArticlesFine;
-  const idx = arr.findIndex(a => a.code === code);
+  const idx = arr.findIndex(a => lawKey(a) === key);
   if (idx >= 0) arr.splice(idx, 1);
   refreshLawSelection(stateKey);
 }
@@ -2593,7 +2650,7 @@ function refreshLawSelection(stateKey) {
     <div class="law-selected-title">Выбрано (${arr.length}):</div>
     ${arr.map(l => `
       <div class="law-row selected">
-        <button type="button" class="law-btn remove" data-rm="${l.code}">−</button>
+        <button type="button" class="law-btn remove" data-rm="${escapeHtml(lawKey(l))}">−</button>
         <span class="law-code">${escapeHtml(l.code)}</span>
         <span class="law-type">${escapeHtml(l.codeType)}</span>
         <span class="law-title">${escapeHtml(l.title)}</span>
@@ -4510,7 +4567,7 @@ function renderStaff() {
   if (!canViewStaff(currentProfile)) {
     return `<h2>Доступ запрещён</h2>`;
   }
-  const active = cachedUsers.filter(u => u.status === 'active').length;
+  const active = cachedUsers.filter(u => isPolice(u) && u.status === 'active').length;
   const iCanManage = canManageStaff(currentProfile);
   const myRoles = rolesIAssign(currentProfile);
 
@@ -4563,6 +4620,7 @@ function renderStaff() {
 
       const editable = canEditUser(currentProfile, u);
       const canWarnTarget = canWarnAwardReset(currentProfile, u);
+      const canResetTarget = canResetPasswords(currentProfile) && lvl(currentProfile.rank) > lvl(u.rank);
       const warns = u.warnings || [];
       const heavy = warns.filter(w => w.severity === 'heavy').length;
       const analysis = analyzeWarnings(warns);
@@ -4607,7 +4665,7 @@ function renderStaff() {
           ` : `
             ${canWarnTarget ? `<button class="btn secondary" data-warn="${u.uid}">⚠️</button>` : ''}
             ${canWarnTarget && canGiveAwards(currentProfile) ? `<button class="btn secondary" data-award="${u.uid}" title="Поощрение">🏅</button>` : ''}
-            ${canWarnTarget && canResetPasswords(currentProfile) ? `<button class="btn secondary" data-reset="${u.uid}" title="Сбросить пароль">🔑</button>` : ''}
+            ${canResetTarget ? `<button class="btn secondary" data-reset="${u.uid}" title="Сбросить пароль">🔑</button>` : ''}
             ${editable ? `
               <select data-status="${u.uid}" class="status-select" title="Статус сотрудника">
                 ${Object.entries(STATUS_LABELS)
@@ -5906,13 +5964,38 @@ async function saveTestResultAndGetId(test, answers, score, total, percent, pass
     total,
     percent,
     passed,
-    answers,
     startedAt: startedAt || new Date().toISOString(),
     finishedAt: serverTimestamp(),
     audience: test.audience || 'all',
     testQuestionsEditedAt: test.questionsEditedAt || null   // ⬅️ НОВОЕ ПОЛЕ
   });
+  // Разбор ответов (с правильными ответами) храним ОТДЕЛЬНО от результата:
+  // сдававший его не читает, читают только проверяющие (Полковник+ / СА / РП-Куратор)
+  await saveTestResultAnswers(ref.id, answers);
   return ref.id;
+}
+
+// Сохранение разбора ответов в защищённый поддокумент
+async function saveTestResultAnswers(resultId, answers) {
+  if (!Array.isArray(answers)) return;
+  try {
+    await setDoc(doc(db, 'testResults', resultId, 'private', 'answers'), { answers });
+  } catch (e) {
+    // результат уже сохранён — без разбора проверка всё равно возможна
+    console.warn('Не удалось сохранить разбор ответов:', e);
+  }
+}
+
+// Загрузка разбора ответов (только для проверяющих)
+async function loadTestResultAnswers(resultId) {
+  try {
+    const snap = await getDoc(doc(db, 'testResults', resultId, 'private', 'answers'));
+    const list = snap.exists() ? snap.data().answers : null;
+    return Array.isArray(list) ? list : null;
+  } catch (e) {
+    console.warn('Не удалось загрузить разбор ответов:', e);
+    return null;
+  }
 }
 
 // Проверяет, был ли тест изменён после прохождения
@@ -5924,24 +6007,33 @@ function isTestOutdated(result) {
 }
 
 // ---------- Страница результата ----------
-function renderTestResult(resultId) {
-  setTimeout(() => {
+function renderTestResult(resultId, attempt = 0) {
+  setTimeout(async () => {
     const box = document.getElementById('testResultBox');
     if (!box) return;
 
     const r = cachedTestResults.find(x => x.id === resultId);
     if (!r) {
+      if (attempt >= 20) {
+        box.innerHTML = `<p class="doc-meta" style="color:var(--danger)">Результат не найден или нет доступа.</p>
+          <button class="btn" id="btnBackToTestsErr">← К списку тестов</button>`;
+        document.getElementById('btnBackToTestsErr')?.addEventListener('click', () => { location.hash = '#/tests'; });
+        return;
+      }
       box.innerHTML = '<p class="doc-meta">Загрузка результата...</p>';
-      setTimeout(() => renderTestResult(resultId), 500);
+      setTimeout(() => renderTestResult(resultId, attempt + 1), 500);
       return;
     }
 
-    // Проверка прав: свой результат или Полковник+
-    const canViewDetails = r.userId === currentUser.uid || lvl(currentProfile.rank) >= 13;
+    // Разбор ответов видят только проверяющие (Полковник+ / Старший администратор / РП-Куратор).
+    // Сдававший видит только итог: сдал/не сдал и сколько верных.
+    const canViewDetails = canSeeAllTests(currentProfile);
+    let answers = Array.isArray(r.answers) ? r.answers : null;  // старые записи — ответы внутри результата
+    if (canViewDetails && !answers) answers = await loadTestResultAnswers(resultId);
 
-    const answersHtml = (canViewDetails && r.answers) ? `
+    const answersHtml = (canViewDetails && answers) ? `
       <h3 class="profile-section-title">📋 Разбор ответов</h3>
-      ${r.answers.map((a, i) => `
+      ${answers.map((a, i) => `
         <div class="test-review-item ${a.isCorrect ? 'correct' : 'wrong'}">
           <div class="test-review-head">
             <span>${i+1}. ${escapeHtml(a.questionText)}</span>
@@ -5968,7 +6060,7 @@ function renderTestResult(resultId) {
       ${outdated ? `
         <div class="test-outdated-notice">
           ⚠️ <strong>Тест был изменён после этой попытки.</strong><br>
-          Вопросы могли поменяться — актуальность разбора ниже может быть под вопросом.
+          Вопросы могли поменяться — результат может быть уже неактуальным.
         </div>
       ` : ''}
 
@@ -6185,11 +6277,15 @@ function renderTestHistoryList(testId, results) {
 }
 
 // Модалка с полным разбором попытки
-function showTestResultDetails(resultId) {
+async function showTestResultDetails(resultId) {
   const r = cachedTestResults.find(x => x.id === resultId);
   if (!r) return toast('Результат не найден', 'err');
 
-  const answersHtml = (r.answers && r.answers.length) ? r.answers.map((a, i) => `
+  // Разбор ответов хранится в защищённом поддокументе (старые записи — внутри результата)
+  let answers = Array.isArray(r.answers) ? r.answers : null;
+  if (!answers) answers = await loadTestResultAnswers(resultId);
+
+  const answersHtml = (answers && answers.length) ? answers.map((a, i) => `
     <div class="test-review-item ${a.isCorrect ? 'correct' : 'wrong'}">
       <div class="test-review-head">
         <span>${i+1}. ${escapeHtml(a.questionText)}</span>
@@ -6462,7 +6558,10 @@ onAuthStateChanged(auth, async user => {
     }
 
     buildNav();
-    subscribeUsers();
+    // Гражданский по правилам читает только тесты и свои результаты,
+    // кадры/отчёты/конфиг ему недоступны — не подписываемся
+    const canReadStaffData = isPolice(profile) || canReview(profile) || canManageStaff(profile);
+    if (canReadStaffData) subscribeUsers();
     if (canManageStaff(profile)) subscribeInvites();
     if (canResetPasswords(profile)) subscribeResets();
     if (isPolice(profile) || canReview(profile) || canManageStaff(profile)) {
@@ -6485,7 +6584,7 @@ onAuthStateChanged(auth, async user => {
     // Результаты — подписка для ВСЕХ, чтобы каждый видел свой результат
     subscribeTestResults();
     // Чек-листы повышения — видны всем, кто может видеть кадры
-    subscribePromotionConfig();
+    if (canReadStaffData) subscribePromotionConfig();
     render();
     hidePreloader('Добро пожаловать');
 
@@ -6493,11 +6592,15 @@ onAuthStateChanged(auth, async user => {
     checkFiredNotification(profile);
 
     // Периодически (раз в час) проверяем, не пора ли вернуться из отпуска
-    setInterval(() => {
+    if (vacationCheckInterval) clearInterval(vacationCheckInterval);
+    vacationCheckInterval = setInterval(() => {
       if (currentProfile) checkExpiredVacation(currentProfile);
     }, 60 * 60 * 1000);
   } else {
     currentUser = null; currentProfile = null;
+    if (usersUnsub) { usersUnsub(); usersUnsub = null; }
+    if (vacationCheckInterval) { clearInterval(vacationCheckInterval); vacationCheckInterval = null; }
+    annInitialLoadDone = false;
     if (reportsUnsub) { reportsUnsub(); reportsUnsub = null; }
     if (invitesUnsub) { invitesUnsub(); invitesUnsub = null; }
     if (resetsUnsub) { resetsUnsub(); resetsUnsub = null; }
@@ -6999,7 +7102,7 @@ function openPromotionEditor() {
           minDetentions: parseInt(row.querySelector('[data-field="minDetentions"]').value, 10) || 0,
           minFines:      parseInt(row.querySelector('[data-field="minFines"]').value, 10) || 0,
           maxWarnings:   parseInt(row.querySelector('[data-field="maxWarnings"]').value, 10) || 0,
-          requiredTests: []
+          requiredTests: promotionRules.byRole?.[role]?.requiredTests || []
         };
       });
 
@@ -7091,7 +7194,7 @@ async function downloadBackup() {
   // Безопасный режим: исключены invites и passwordResets (персональные запросы)
   const COLLECTIONS = [
     'users','reports','detentions','fines',
-    'announcements','tests','testResults'
+    'announcements','tests','testResults','vacationRequests'
   ];
 
   const backup = {
@@ -7176,7 +7279,10 @@ function openVacationModal() {
   const today = new Date();
   const maxDate = new Date();
   maxDate.setDate(maxDate.getDate() + 90);
-  const fmtInput = d => d.toISOString().slice(0, 10);
+  const fmtInput = d => {
+    const p2 = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  };
 
   openModal(`
     <h3>🏖 Заявка на отпуск</h3>
@@ -7622,13 +7728,15 @@ async function processInterruptedTest(run, reason) {
       percent,
       passed: false,
       failReason: reason, // 🔥 Записываем причину
-      answers: answerLog,
       startedAt: run.startedAt,
       finishedAt: serverTimestamp(),
       audience: run.test.audience || 'all',
       testQuestionsEditedAt: run.test.questionsEditedAt || null
     });
-    
+
+    // Разбор ответов — в защищённый поддокумент (как и при обычной сдаче)
+    await saveTestResultAnswers(ref.id, answerLog);
+
     // Перекидываем на результат с пометкой провала
     location.hash = '#/test-result/' + ref.id;
     toast('Тест провален: ' + reason, 'err');
@@ -7775,4 +7883,17 @@ window.addEventListener('error', (event) => {
     event.preventDefault(); // Отменяем вывод в консоль
     return true;
   }
+});
+
+/* ==================== ГЛОБАЛЬНАЯ ОБРАБОТКА ОШИБОК ЗАПИСИ ==================== */
+// Если Firestore отклонил запись (правила/сеть), показываем тост вместо молчаливого сбоя
+window.addEventListener('unhandledrejection', (event) => {
+  const err = event.reason;
+  const code = err?.code || '';
+  const msg = code === 'permission-denied'
+    ? 'Нет прав для этого действия'
+    : (err?.message || 'Неизвестная ошибка');
+  console.warn('Необработанная ошибка:', err);
+  if (document.getElementById('firedNotice')) return;
+  try { toast('Ошибка: ' + msg, 'err'); } catch (e) { /* toast ещё не инициализирован — игнорируем */ }
 });

@@ -38,7 +38,8 @@ const COLLECTIONS = [
   'fines',
   'announcements',
   'tests',
-  'testResults'
+  'testResults',
+  'vacationRequests'
 ];
 const CONFIG_IDS = ['dashboard', 'promotion'];
 
