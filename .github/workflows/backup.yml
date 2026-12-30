@@ -21,7 +21,7 @@ jobs:
           node-version: '24'
 
       - name: Установка firebase-admin
-        run: npm install firebase-admin@12 --no-save
+        run: npm install firebase-admin@14 --no-save
 
       - name: Создание бэкапа
         env:
