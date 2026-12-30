@@ -5264,3 +5264,147 @@ body:has(.modal-overlay) .scroll-top-btn {
   border-color: var(--accent);
   color: #0a0f1c;
 }
+
+/* ============================================================
+   ПОИСК v2: группы результатов, подсветка совпадений, анимации
+   ============================================================ */
+
+/* --- поле поиска: крестик очистки --- */
+.search-box { position: relative; }
+.search-box input { padding-right: 36px; }
+.search-clear {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--bg-2);
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  transition: background .15s ease, color .15s ease, transform .15s ease;
+}
+.search-clear.show { display: flex; }
+.search-clear:hover { background: var(--accent); color: #0a0f1c; transform: translateY(-50%) scale(1.1); }
+
+/* --- группы результатов по документам --- */
+.search-group { margin: 0 0 22px; }
+.search-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 0 2px;
+}
+.search-group-title { font-size: 15px; font-weight: 700; color: var(--text); letter-spacing: .2px; }
+.search-group-count {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+.search-block { color: var(--muted); font-weight: 400; font-size: 12px; }
+
+/* --- карточка результата --- */
+.search-result {
+  transition: background .18s ease, transform .18s ease, box-shadow .18s ease;
+  animation: searchCardIn .3s cubic-bezier(.2, .7, .2, 1) both;
+}
+.search-result:hover { transform: translateX(3px); box-shadow: 0 4px 16px rgba(0, 0, 0, .25); }
+.search-result:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.search-result h4 { line-height: 1.35; }
+
+/* --- выделение совпадений в результатах (сниппет и заголовок) --- */
+.search-result mark.search-mark {
+  color: #0a0f1c;
+  background: var(--accent);
+  padding: 0 3px;
+  border-radius: 3px;
+  font-weight: 600;
+}
+.search-result p mark.search-mark {
+  color: #0a0f1c;
+  background: rgba(240, 180, 41, .85);
+  padding: 0 2px;
+  font-weight: 500;
+}
+
+/* --- постоянные метки совпадений в самом документе --- */
+.doc-body mark.search-mark {
+  color: inherit;
+  background-color: rgba(240, 180, 41, .28);
+  border-radius: 4px;
+  padding: 0 3px;
+  box-shadow: inset 0 -2px 0 rgba(240, 180, 41, .55);
+  animation: searchMarkPop 1.6s ease-out both;
+}
+
+/* --- кнопка «Показать ещё» --- */
+.search-more { display: block; margin: 8px auto 0; width: auto; min-width: 220px; }
+
+/* --- анимации --- */
+@keyframes searchCardIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes searchMarkPop {
+  0% {
+    background-color: rgba(240, 180, 41, .8);
+    box-shadow: 0 0 16px 2px rgba(240, 180, 41, .75), inset 0 -2px 0 rgba(240, 180, 41, .8);
+  }
+  100% {
+    background-color: rgba(240, 180, 41, .28);
+    box-shadow: 0 0 0 0 rgba(240, 180, 41, 0), inset 0 -2px 0 rgba(240, 180, 41, .55);
+  }
+}
+
+/* --- обновлённая «вспышка» блока/статьи при переходе (перекрывает старую анимацию) --- */
+.doc-body [data-search-idx].search-highlight {
+  animation: searchBlockPulse 3s cubic-bezier(.22, .9, .3, 1) both;
+  border-radius: 10px;
+}
+@keyframes searchBlockPulse {
+  0% {
+    background-color: rgba(240, 180, 41, .26);
+    box-shadow: 0 0 0 0 rgba(240, 180, 41, 0);
+    outline: 2px solid transparent;
+    outline-offset: 6px;
+  }
+  12% {
+    background-color: rgba(240, 180, 41, .2);
+    box-shadow: 0 0 34px 4px rgba(240, 180, 41, .5);
+    outline: 2px solid rgba(240, 180, 41, .85);
+    outline-offset: 6px;
+  }
+  60% {
+    background-color: rgba(240, 180, 41, .09);
+    box-shadow: 0 0 16px 1px rgba(240, 180, 41, .2);
+    outline: 2px solid rgba(240, 180, 41, .35);
+    outline-offset: 6px;
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 rgba(240, 180, 41, 0);
+    outline: 2px solid transparent;
+    outline-offset: 6px;
+  }
+}
+
+/* --- уважение к настройке «уменьшить движение» --- */
+@media (prefers-reduced-motion: reduce) {
+  .search-result,
+  .doc-body mark.search-mark {
+    animation: none !important;
+  }
+  .search-result { transition: none; }
+}

@@ -3214,11 +3214,10 @@ function renderDoc(id) {
   const d = DOCS.find(x => x.id === id);
   if (!d) return `<h2>Документ не найден</h2>`;
 
-  // Оглавление показываем только для крупных кодексов
-  const DOCS_WITH_TOC = ['uk', 'ak', 'pk', 'dk'];
-  const showTOC = DOCS_WITH_TOC.includes(id);
-  const chapters = showTOC ? buildDocTOC(d.content) : [];
-  const tocHTML = renderDocTOC(chapters);
+  // Оглавление — для любого документа с главами/разделами (от 3 штук), а для кодексов — всегда
+  const chapters = buildDocTOC(d.content);
+  const showTOC = chapters.length >= 3 || ['uk', 'ak', 'pk', 'dk'].includes(id);
+  const tocHTML = showTOC ? renderDocTOC(chapters) : '';
 
   setTimeout(() => {
     if (!showTOC) return;
@@ -3248,15 +3247,7 @@ function renderDoc(id) {
 
         window.scrollTo({ top: Math.max(0, targetY), behavior: 'smooth' });
 
-        const startHighlight = () => {
-          el.classList.add('search-highlight');
-          setTimeout(() => el.classList.remove('search-highlight'), 2000);
-        };
-        if ('onscrollend' in window) {
-          window.addEventListener('scrollend', startHighlight, { once: true });
-        } else {
-          setTimeout(startHighlight, 2500);
-        }
+        flashHighlight(el, 2600);
       };
     });
   }, 0);
@@ -3278,21 +3269,14 @@ function buildDocTOC(content) {
     const t = raw.trim();
     if (!t) continue;
     if (/^\[\[IMG:.+\]\]$/.test(t)) continue;
-    if (/^═{3,}$/.test(t))          continue;
+    if (/^═{3,}$/.test(t)) continue;
 
-    if (/^ГЛАВА\s+[IVXLCDM\d]+[\.\s]/i.test(t)) {
-      idx++;
-      chapters.push({ idx, title: t, type: 'chapter' });
-      continue;
-    }
-    if (/^(Полицейский Департамент|База SWAT|База Национальной Гвардии|Остров Губернатора)$/i.test(t)) {
-      idx++;
-      chapters.push({ idx, title: t, type: 'object' });
-      continue;
-    }
-    if (/^(Статья\s+)?\d+(\.\d+)*\.?\s+\S/.test(t)) {
-      idx++;
-      continue;   // статьи не выводим в TOC
+    // Индексы 1:1 совпадают с formatDocContent → data-search-idx
+    const kind = classifyDocLine(t);
+    if (!kind) continue;
+    idx++;
+    if (kind === 'chapter' || kind === 'object') {
+      chapters.push({ idx, title: t, type: kind });
     }
   }
   return chapters;
@@ -3343,6 +3327,18 @@ function renderDocTOC(chapters) {
 //   "═══════"                             → горизонтальный разделитель
 //   "[[IMG:путь]]"                        → картинка
 //   всё остальное                         → обычный текст
+// Единая классификация строки документа — используется и разметкой (formatDocContent),
+// и поиском (splitDocIntoBlocks), и оглавлением (buildDocTOC), чтобы индексы
+// блоков data-search-idx всегда совпадали.
+function classifyDocLine(t) {
+  if (/^ГЛАВА\s+[IVXLCDM\d]+[\.\s]/i.test(t)) return 'chapter';
+  if (/^РАЗДЕЛ\s+[IVXLCDM\d]+[\.\s:]/i.test(t)) return 'chapter';
+  if (/^(Полицейский Департамент|База SWAT|База Национальной Гвардии|Остров Губернатора)$/i.test(t)) return 'object';
+  if (/^(Статья\s+)?\d+(\.\d+)*\.?\s+\S/.test(t)) return 'article';
+  if (/^Статья\s+\d+(\.\d+)*\.?\s*$/.test(t)) return 'article';
+  return null;
+}
+
 function formatDocContent(content) {
   const lines = String(content || '').split('\n');
   const out = [];
@@ -3351,7 +3347,7 @@ function formatDocContent(content) {
 
   const flush = () => {
     if (!buffer.length) return;
-    const attr = blockIdx >= 0 ? ` data-search-idx="${blockIdx}"` : '';
+    const attr = ` data-search-idx="${blockIdx}"`;   // всегда, в т.ч. -1 (вводный блок) — чтобы поиск мог к нему прокрутить
     out.push(`<p class="doc-p"${attr}>${escapeHtml(buffer.join('\n'))}</p>`);
     buffer = [];
   };
@@ -3366,7 +3362,7 @@ function formatDocContent(content) {
     if (/^\[\[IMG:.+\]\]$/.test(t)) {
       flush();
       const url = t.slice(6, -2).trim();
-      const imgAttr = blockIdx >= 0 ? ` data-search-idx="${blockIdx}"` : '';
+      const imgAttr = ` data-search-idx="${blockIdx}"`;
       out.push(`<figure class="doc-image"${imgAttr}>
         <img src="${escapeHtml(url)}" alt="" loading="lazy">
       </figure>`);
@@ -3380,24 +3376,21 @@ function formatDocContent(content) {
       continue;
     }
 
-    // Глава
-    if (/^ГЛАВА\s+[IVXLCDM\d]+[\.\s]/i.test(t)) {
+    // Глава / Раздел / Объект / Статья — единая классификация (classifyDocLine)
+    const kind = classifyDocLine(t);
+    if (kind === 'chapter') {
       flush();
       blockIdx++;
       out.push(`<h2 class="doc-chapter" data-search-idx="${blockIdx}">${escapeHtml(t)}</h2>`);
       continue;
     }
-
-    // Объекты в Главе 2 "Юрисдикция"
-    if (/^(Полицейский Департамент|База SWAT|База Национальной Гвардии|Остров Губернатора)$/i.test(t)) {
+    if (kind === 'object') {
       flush();
       blockIdx++;
       out.push(`<h3 class="doc-object" data-search-idx="${blockIdx}">${escapeHtml(t)}</h3>`);
       continue;
     }
-
-    // Статья
-    if (/^(Статья\s+)?\d+(\.\d+)*\.?\s+\S/.test(t)) {
+    if (kind === 'article') {
       flush();
       blockIdx++;
       out.push(`<h3 class="doc-article" data-search-idx="${blockIdx}">${escapeHtml(t)}</h3>`);
@@ -3433,16 +3426,10 @@ function splitDocIntoBlocks(content) {
     if (/^\[\[IMG:.+\]\]$/.test(t)) { ensureCurrent(); current.lines.push(t); continue; }
     if (/^═{3,}$/.test(t))          { ensureCurrent(); current.lines.push(t); continue; }
 
-    if (/^ГЛАВА\s+[IVXLCDM\d]+[\.\s]/i.test(t)) {
-      current = { idx: counter++, title: t, type: 'chapter', lines: [t] };
-      blocks.push(current); continue;
-    }
-    if (/^(Полицейский Департамент|База SWAT|База Национальной Гвардии|Остров Губернатора)$/i.test(t)) {
-      current = { idx: counter++, title: t, type: 'object', lines: [t] };
-      blocks.push(current); continue;
-    }
-    if (/^(Статья\s+)?\d+(\.\d+)*\.?\s+\S/.test(t)) {
-      current = { idx: counter++, title: t, type: 'article', lines: [t] };
+    // Глава / Раздел / Объект / Статья — та же классификация, что и в разметке
+    const kind = classifyDocLine(t);
+    if (kind) {
+      current = { idx: counter++, title: t, type: kind, lines: [t] };
       blocks.push(current); continue;
     }
 
@@ -3456,118 +3443,414 @@ function splitDocIntoBlocks(content) {
 let pendingScrollBlockIdx = null;
 let pendingScrollDocId    = null;
 
+let pendingScrollTokens = null;
+let currentSearchState = null;          // { raw, tokens, groups, shown }
+const SEARCH_PAGE_LIMIT = 40;
+
 function goToDocBlock(docId, blockIdx) {
   pendingScrollDocId    = docId;
   pendingScrollBlockIdx = blockIdx;
+  pendingScrollTokens   = currentSearchState ? currentSearchState.tokens : null;
 
   const targetHash = '#/doc/' + docId;
   if (location.hash === targetHash) {
-    scrollToPendingBlock();
+    // Мы уже на странице этого документа (экран мог занимать поиск) — перерисовываем:
+    // render() сам вызовет scrollToPendingBlock() и подсветит статью
+    render();
   } else {
     location.hash = targetHash;
   }
 }
 
+// Плавная прокрутка к элементу с учётом высоты шапки
+function scrollToEl(el, extra = 20) {
+  if (!el) return;
+  const topbar = document.querySelector('.topbar');
+  const offset = (topbar?.offsetHeight || 70) + 16 + extra;
+  const rect = el.getBoundingClientRect();
+  window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - offset), behavior: 'smooth' });
+}
+
+// Короткая «вспышка» блока (CSS-анимация searchBlockPulse) с перезапуском при повторном вызове
+function flashHighlight(el, ms = 3000) {
+  if (!el) return;
+  el.classList.remove('search-highlight');
+  void el.offsetWidth;                  // перезапуск CSS-анимации
+  el.classList.add('search-highlight');
+  clearTimeout(el._hlTimer);
+  el._hlTimer = setTimeout(() => el.classList.remove('search-highlight'), ms + 120);
+}
+
 function scrollToPendingBlock() {
   if (pendingScrollBlockIdx == null) return;
   const idx = pendingScrollBlockIdx;
+  const tokens = pendingScrollTokens;
   pendingScrollBlockIdx = null;
   pendingScrollDocId    = null;
-
-  if (idx < 0) return;
+  pendingScrollTokens   = null;
 
   setTimeout(() => {
-    const el = document.querySelector(`[data-search-idx="${idx}"]`);
-    if (!el) return;
+    const els = Array.from(document.querySelectorAll(`[data-search-idx="${idx}"]`));
+    if (!els.length) return;
 
-    // Что запустить после остановки скролла
-    const startHighlight = () => {
-      el.classList.add('search-highlight');
-      setTimeout(() => el.classList.remove('search-highlight'), 2000);
-    };
-
-    // Убираем прежние подписки (если поиск запускали повторно)
-    if (window._searchScrollEnd) {
-      window.removeEventListener('scrollend', window._searchScrollEnd);
-      clearTimeout(window._searchScrollFallback);
-      window._searchScrollEnd = null;
+    // 1) подсветить сами совпадения внутри блока (постоянные метки <mark>)
+    let firstMarked = null;
+    if (tokens && tokens.length) {
+      for (const el of els) {
+        if (markTokensInElement(el, tokens) && !firstMarked) firstMarked = el;
+      }
     }
 
-    // Резервный таймаут — на случай, если scrollend не сработает (старый браузер)
-    window._searchScrollFallback = setTimeout(startHighlight, 2500);
-
-    // Ждём события «скролл закончился» — тогда и включаем подсветку
-    if ('onscrollend' in window) {
-      window._searchScrollEnd = () => {
-        window.removeEventListener('scrollend', window._searchScrollEnd);
-        clearTimeout(window._searchScrollFallback);
-        window._searchScrollEnd = null;
-        startHighlight();
-      };
-      window.addEventListener('scrollend', window._searchScrollEnd, { once: true });
-    }
-
-    // Сам плавный скролл — запускаем в конце
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    // 2) «вспышка»: у блока с заголовком мигает заголовок; у вводного блока — абзац с совпадением
+    const first = els[0];
+    const isHeading = first.tagName === 'H2' || first.tagName === 'H3' || first.classList.contains('doc-object');
+    if (isHeading) flashHighlight(first, 3000);
+    const target = firstMarked || first;
+    if (!isHeading) flashHighlight(target, 3000);
+    scrollToEl(target, isHeading ? 20 : 50);
   }, 80);
 }
 
-/* ===== ПОИСК ===== */
-function globalSearch(query) {
-  const q = query.trim().toLowerCase();
-  if (!q) { render(); return; }
+/* ==================== ПОИСК ПО ДОКУМЕНТАЦИИ ==================== */
 
-  const results = [];
-  DOCS.forEach(doc => {
-    const blocks = splitDocIntoBlocks(doc.content);
-    blocks.forEach(block => {
-      const text = block.lines.join('\n');
-      const lower = text.toLowerCase();
-      const at = lower.indexOf(q);
-      if (at < 0) return;
+/* ---------- нормализация (регистр + ё→е); длина строки сохраняется, поэтому индексы те же ---------- */
+function normSearchChar(ch) {
+  const l = ch.toLowerCase();
+  return l === 'ё' ? 'е' : l;
+}
+function normSearchStr(s) {
+  const str = String(s || '');
+  let r = '';
+  for (let i = 0; i < str.length; i++) r += normSearchChar(str[i]);
+  return r;
+}
+const WORD_CHAR_RE = /[0-9a-zа-я]/;
+// Окончания для простого «стемминга» запроса: «тайна» → «тайн» найдёт «тайны/тайну/тайне»
+const SEARCH_ENDINGS = ['иями','ями','ами','ого','его','ому','ему','ыми','ими','иях','ях','ов','ев','ей','ой','ий','ый','ая','яя','ое','ее','ые','ие','ую','юю','ом','ем','ам','ям','ать','ять','ить','еть','ишь','ешь','ете','ите','а','я','о','е','ы','и','у','ю','ь','й'];
+function stemSearchWord(w) {
+  if (w.length < 5) return null;
+  for (const e of SEARCH_ENDINGS) {
+    if (w.endsWith(e) && w.length - e.length >= 4) return w.slice(0, -e.length);
+  }
+  return null;
+}
+function parseSearchQuery(raw) {
+  const norm = normSearchStr(String(raw || '').trim());
+  // слова: буквы/цифры; внутри допускаются точки и дефисы («6.2», «12.8.1»)
+  const words = norm.match(/[0-9a-zа-я]+(?:[.\-][0-9a-zа-я]+)*/g) || [];
+  let tokens = [];
+  const seen = new Set();
+  for (const w of words) {
+    if (seen.has(w)) continue;
+    seen.add(w);
+    const numeric = /^\d+(\.\d+)*$/.test(w);
+    tokens.push({ text: w, numeric, stem: numeric ? null : stemSearchWord(w) });
+  }
+  // «статья 9.5», «ст. 6.2» — слово «статья» рядом с номером не обязательно должно быть в тексте
+  // (в Дорожном кодексе, например, пункты идут без слова «Статья»)
+  if (tokens.length > 1 && tokens.some(t => t.numeric)) {
+    const wordsAroundNumber = new Set(['статья', 'статьи', 'статье', 'статью', 'статьей', 'ст', 'стр']);
+    const filtered = tokens.filter(t => t.numeric || !wordsAroundNumber.has(t.text));
+    if (filtered.some(t => t.numeric)) tokens = filtered;
+  }
+  return tokens;
+}
 
-      const SNIPPET_MAX = 160;   // максимум символов в сниппете
-      const start = Math.max(0, at - 60);
-      const end   = Math.min(text.length, start + SNIPPET_MAX);
-      const snippet =
-        (start > 0 ? '…' : '') +
-        text.slice(start, end).replace(/\s+/g, ' ') +
-        (end < text.length ? '…' : '');
+// Все вхождения одного токена в НОРМАЛИЗОВАННОЙ строке → [[start, end], ...]
+function findTokenInNorm(norm, tok) {
+  const ranges = [];
+  if (tok.numeric) {
+    // Номер статьи/число. «6.3» не должно находиться внутри «16.3», «6.30», «6.3.1»,
+    // но «6.3.» в конце предложения — это нормальное совпадение.
+    const hasDot = tok.text.includes('.');
+    let i = norm.indexOf(tok.text);
+    while (i >= 0) {
+      const end = i + tok.text.length;
+      const prev = i > 0 ? norm[i - 1] : '';
+      const prev2 = i > 1 ? norm[i - 2] : '';
+      const next = norm[end] || '';
+      const next2 = norm[end + 1] || '';
+      const badLeft = prev === '.' ? /\d/.test(prev2) : /\d/.test(prev);
+      // для составного номера («6.3») запрещаем продолжение вида «6.3.1»; для целого («12») — разрешаем «12.7»
+      const badRight = /\d/.test(next) || (hasDot && next === '.' && /\d/.test(next2));
+      if (!badLeft && !badRight) ranges.push([i, end]);
+      i = norm.indexOf(tok.text, i + 1);
+    }
+  } else {
+    let i = norm.indexOf(tok.text);
+    while (i >= 0) {
+      ranges.push([i, i + tok.text.length]);
+      i = norm.indexOf(tok.text, i + 1);
+    }
+    if (tok.stem) {
+      let j = norm.indexOf(tok.stem);
+      while (j >= 0) {
+        const prev = j > 0 ? norm[j - 1] : '';
+        if (!prev || !WORD_CHAR_RE.test(prev)) {
+          let e = j + tok.stem.length;
+          while (e < norm.length && WORD_CHAR_RE.test(norm[e])) e++;
+          ranges.push([j, e]);
+        }
+        j = norm.indexOf(tok.stem, j + 1);
+      }
+    }
+  }
+  return ranges;
+}
+function mergeRanges(arr) {
+  if (!arr.length) return [];
+  const sorted = arr.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const out = [sorted[0].slice()];
+  for (let i = 1; i < sorted.length; i++) {
+    const last = out[out.length - 1];
+    if (sorted[i][0] < last[1]) last[1] = Math.max(last[1], sorted[i][1]);
+    else out.push(sorted[i].slice());
+  }
+  return out;
+}
+// Совпадения ВСЕХ слов запроса в нормализованной строке; null — если хотя бы одного слова нет
+function rangesForNorm(norm, tokens) {
+  const all = [];
+  for (const tok of tokens) {
+    const rs = findTokenInNorm(norm, tok);
+    if (!rs.length) return null;
+    for (const r of rs) all.push(r);
+  }
+  return mergeRanges(all);
+}
+function findTokenRanges(text, tokens) {
+  return rangesForNorm(normSearchStr(text), tokens);
+}
 
-      results.push({
-        docId:      doc.id,
-        docTitle:   doc.title,
-        blockIdx:   block.idx,
-        blockTitle: block.title,
-        snippet
-      });
-    });
-  });
+/* ---------- подсветка совпадений ---------- */
+function markTokensInElement(root, tokens) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+  const textNodes = [];
+  while (walker.nextNode()) textNodes.push(walker.currentNode);
+  let changed = false;
+  for (const node of textNodes) {
+    const text = node.nodeValue;
+    if (!text || !text.trim()) continue;
+    const ranges = findTokenRanges(text, tokens);
+    if (!ranges) continue;
+    const frag = document.createDocumentFragment();
+    let pos = 0;
+    for (const [s, e] of ranges) {
+      if (s > pos) frag.appendChild(document.createTextNode(text.slice(pos, s)));
+      const mark = document.createElement('mark');
+      mark.className = 'search-mark';
+      mark.textContent = text.slice(s, e);
+      frag.appendChild(mark);
+      pos = e;
+    }
+    if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+    node.parentNode.replaceChild(frag, node);
+    changed = true;
+  }
+  return changed;
+}
+function highlightHtml(text, tokens) {
+  const ranges = findTokenRanges(text, tokens);
+  if (!ranges || !ranges.length) return escapeHtml(text);
+  let html = '';
+  let pos = 0;
+  for (const [s, e] of ranges) {
+    html += escapeHtml(text.slice(pos, s)) + '<mark class="search-mark">' + escapeHtml(text.slice(s, e)) + '</mark>';
+    pos = e;
+  }
+  return html + escapeHtml(text.slice(pos));
+}
+function buildSnippetHtml(text, ranges) {
+  const SNIPPET_MAX = 170;
+  const anchor = ranges && ranges.length ? ranges[0][0] : 0;
+  const start = Math.max(0, anchor - 64);
+  const end = Math.min(text.length, start + SNIPPET_MAX);
+  let html = start > 0 ? '…' : '';
+  let pos = start;
+  for (const [s, e] of ranges || []) {
+    if (e <= start || s >= end) continue;
+    const cs = Math.max(s, start), ce = Math.min(e, end);
+    html += escapeHtml(text.slice(pos, cs)) + '<mark class="search-mark">' + escapeHtml(text.slice(cs, ce)) + '</mark>';
+    pos = ce;
+  }
+  html += escapeHtml(text.slice(pos, end)) + (end < text.length ? '…' : '');
+  return html.replace(/\s+/g, ' ');
+}
 
+/* ---------- индекс документов (строится один раз, потом поиск мгновенный) ---------- */
+let searchIndexCache = null;
+function getSearchIndex() {
+  if (searchIndexCache) return searchIndexCache;
+  searchIndexCache = DOCS.map((doc, order) => ({
+    doc, order,
+    docTitleNorm: normSearchStr(doc.title),
+    blocks: splitDocIntoBlocks(doc.content).map(b => {
+      const text = b.lines.join('\n');
+      return { idx: b.idx, title: b.title, text, norm: normSearchStr(text), titleNorm: b.title ? normSearchStr(b.title) : '' };
+    })
+  }));
+  return searchIndexCache;
+}
+
+/* ---------- сброс поиска (вызывается при любой смене страницы) ---------- */
+function resetSearchState() {
+  currentSearchState = null;
+  const input = document.getElementById('globalSearch');
+  if (input && input.value) input.value = '';
+  const btn = document.getElementById('globalSearchClear');
+  if (btn) btn.classList.remove('show');
+}
+
+/* ---------- отрисовка результатов (с группировкой и «Показать ещё») ---------- */
+function renderSearchResultsPage(shown) {
+  const st = currentSearchState;
   const contentEl = document.getElementById('content');
+  if (!st || !contentEl) return;
+  const { raw, tokens, groups } = st;
+  const total = groups.reduce((a, g) => a + g.hits.length, 0);
+  shown = Math.min(Math.max(shown, SEARCH_PAGE_LIMIT), total);
+  const prevScroll = st.shown ? window.scrollY : 0;
+  st.shown = shown;
+
+  let left = shown;
+  const visible = [];
+  const sections = [];
+  for (const g of groups) {
+    if (left <= 0) break;
+    const take = g.hits.slice(0, left);
+    left -= take.length;
+    const cards = take.map(h => {
+      const gi = visible.length;
+      visible.push({ g, h });
+      const blockTitleHtml = h.blockTitle
+        ? `<span class="search-block"> → ${highlightHtml(h.blockTitle, tokens)}</span>`
+        : '';
+      return `<div class="search-result" role="button" tabindex="0" data-search-hit="${gi}">
+        <h4>${escapeHtml(g.docTitle)}${blockTitleHtml}</h4>
+        <p>${buildSnippetHtml(h.text, h.ranges)}</p>
+      </div>`;
+    }).join('');
+    sections.push(`<section class="search-group">
+      <div class="search-group-head">
+        <span class="search-group-title">${escapeHtml(g.docTitle)}</span>
+        <span class="search-group-count">${g.hits.length}</span>
+      </div>
+      ${cards}
+    </section>`);
+  }
+
+  const moreHtml = total > shown
+    ? `<button type="button" class="btn secondary search-more" id="btnSearchMore">Показать ещё ${Math.min(SEARCH_PAGE_LIMIT, total - shown)}</button>`
+    : '';
+
   contentEl.innerHTML = `
     <h2>Результаты поиска</h2>
-    <p class="doc-meta">Найдено: ${results.length} по «${escapeHtml(query)}»</p>
-    ${results.length === 0 ? '<p class="doc-meta">Ничего не найдено.</p>' :
-      results.map((r, i) => `
-        <div class="search-result" data-search-result-idx="${i}">
-          <h4>
-            ${escapeHtml(r.docTitle)}
-            ${r.blockTitle
-              ? `<span style="color:var(--muted);font-weight:400;font-size:12px"> → ${escapeHtml(r.blockTitle)}</span>`
-              : ''}
-          </h4>
-          <p>${escapeHtml(r.snippet)}</p>
-        </div>
-      `).join('')
-    }
+    <p class="doc-meta">Найдено: <strong>${total}</strong> · документов: <strong>${groups.length}</strong> · по «${escapeHtml(raw)}»${total > shown ? ` · показаны первые ${shown}` : ''}</p>
+    ${sections.join('')}
+    ${moreHtml}
   `;
 
-  contentEl.querySelectorAll('[data-search-result-idx]').forEach(el => {
-    el.onclick = () => {
-      const r = results[parseInt(el.dataset.searchResultIdx, 10)];
-      goToDocBlock(r.docId, r.blockIdx);
+  contentEl.querySelectorAll('[data-search-hit]').forEach(el => {
+    const jump = () => {
+      const v = visible[Number(el.dataset.searchHit)];
+      if (v) goToDocBlock(v.g.docId, v.h.blockIdx);
     };
+    el.onclick = jump;
+    el.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); jump(); }
+    };
+  });
+
+  const moreBtn = document.getElementById('btnSearchMore');
+  if (moreBtn) moreBtn.onclick = () => renderSearchResultsPage(st.shown + SEARCH_PAGE_LIMIT);
+  if (prevScroll) window.scrollTo(0, prevScroll);
+}
+
+/* ---------- главная функция поиска ---------- */
+function globalSearch(query) {
+  const raw = String(query || '').trim();
+  const clearBtn = document.getElementById('globalSearchClear');
+  if (clearBtn) clearBtn.classList.toggle('show', raw.length > 0);
+  const contentEl = document.getElementById('content');
+  if (!contentEl) return;
+
+  if (!raw) { currentSearchState = null; render(); return; }
+
+  const tokens = parseSearchQuery(raw);
+  if (raw.length < 2 || tokens.length === 0) {
+    currentSearchState = null;
+    contentEl.innerHTML = `<h2>Поиск по документации</h2>
+      <p class="doc-meta">${raw.length < 2
+        ? 'Введите минимум 2 символа — слово или номер статьи (например: «штраф», «6.2», «капт»).'
+        : 'Введите слово или номер статьи.'}</p>`;
+    return;
+  }
+
+  // «ук 6.2», «ак 5.1», «дк 9.5» — ищем только в указанном кодексе
+  let docFilter = null;
+  if (tokens.length > 1) {
+    const CODEBOOK_DOCS = { 'ук': 'uk', 'ак': 'ak', 'дк': 'dk' };
+    const cbIdx = tokens.findIndex(t => CODEBOOK_DOCS[t.text]);
+    if (cbIdx >= 0) {
+      docFilter = CODEBOOK_DOCS[tokens[cbIdx].text];
+      tokens.splice(cbIdx, 1);
+    }
+  }
+
+  const groups = [];
+  for (const item of getSearchIndex()) {
+    if (docFilter && item.doc.id !== docFilter) continue;
+    const docTitleHit = !!rangesForNorm(item.docTitleNorm, tokens);
+    const hits = [];
+    for (const b of item.blocks) {
+      const ranges = rangesForNorm(b.norm, tokens);
+      if (!ranges) continue;
+      const titleHit = b.titleNorm ? !!rangesForNorm(b.titleNorm, tokens) : false;
+      hits.push({ blockIdx: b.idx, blockTitle: b.title, text: b.text, ranges, titleHit });
+    }
+    if (!hits.length) continue;
+    // совпадения в заголовке статьи — выше, затем по порядку в документе
+    hits.sort((a, b) => (b.titleHit ? 1 : 0) - (a.titleHit ? 1 : 0) || a.blockIdx - b.blockIdx);
+    groups.push({ docId: item.doc.id, docTitle: item.doc.title, docTitleHit, order: item.order, hits });
+  }
+  // документы, где совпадение в самом названии, — первыми; остальные в порядке меню
+  groups.sort((a, b) => (b.docTitleHit ? 1 : 0) - (a.docTitleHit ? 1 : 0) || a.order - b.order);
+
+  currentSearchState = { raw, tokens, groups, shown: 0 };
+  renderSearchResultsPage(SEARCH_PAGE_LIMIT);
+}
+
+/* ---------- интерфейс поиска: крестик очистки, Enter, Esc ---------- */
+function initSearchUI() {
+  const input = document.getElementById('globalSearch');
+  if (!input) return;
+  const box = input.closest('.search-box');
+  if (box && !document.getElementById('globalSearchClear')) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'globalSearchClear';
+    btn.className = 'search-clear';
+    btn.title = 'Очистить поиск';
+    btn.setAttribute('aria-label', 'Очистить поиск');
+    btn.textContent = '×';
+    btn.addEventListener('click', () => {
+      input.value = '';
+      globalSearch('');
+      input.focus();
+    });
+    box.appendChild(btn);
+  }
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const first = document.querySelector('#content .search-result');
+      if (first) { e.preventDefault(); first.click(); }
+    } else if (e.key === 'Escape' && input.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      input.value = '';
+      globalSearch('');
+      input.blur();
+    }
   });
 }
 
@@ -3718,7 +4001,7 @@ function renderReportsList() {
     visible.map(r => {
       const cls = 'report-card status-' + r.status;
       const canDel = canDelReports(currentProfile);
-      const canRev = canReview(currentProfile);
+      const canRev = canReview(currentProfile) && r.authorUid !== currentUser.uid; // свою запись проверять нельзя (как в правилах)
       const canPin = canTogglePin(r);
       const actions = (canRev || canDel || canPin) ? `
         <div class="report-actions">
@@ -5052,7 +5335,8 @@ function renderDetentions() {
 }
 
 function renderDetentionCard(r) {
-  const canRev = canReview(currentProfile);
+  // Свою запись проверять нельзя (правила требуют, чтобы проверяющий не был автором)
+  const canRev = canReview(currentProfile) && r.authorUid !== currentUser.uid;
   const canDel = CAN_DELETE_REPORTS.includes(currentProfile.rank);
   const canRel = canReleaseEarly(currentProfile);
   const canEdit = canEditRecord(r);
@@ -5196,7 +5480,8 @@ function renderFines() {
 }
 
 function renderFineCard(r) {
-  const canRev = canReview(currentProfile);
+  // Свою запись проверять нельзя (правила требуют, чтобы проверяющий не был автором)
+  const canRev = canReview(currentProfile) && r.authorUid !== currentUser.uid;
   const canDel = CAN_DELETE_REPORTS.includes(currentProfile.rank);
   const canEdit = canEditRecord(r);
 
@@ -6380,6 +6665,9 @@ function refreshTestHistoryList(testId) {
 /* ==================== РОУТЕР ==================== */
 function render() {
   if (!currentProfile) return;
+
+  // Любая смена страницы закрывает режим поиска (результаты живут только до перехода)
+  resetSearchState();
   const hash = location.hash || '#/home';
 
   // 🔥 ПРОВЕРКА ПЕРЕХОДА ПО САЙТУ: если ушли со страницы теста -> провал
@@ -6453,6 +6741,7 @@ document.querySelector('.brand')?.addEventListener('click', () => {
 document.getElementById('login-pass').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 document.getElementById('reg-pass').addEventListener('keydown', e => { if (e.key === 'Enter') doRegister(); });
 document.getElementById('globalSearch').addEventListener('input', e => globalSearch(e.target.value));
+initSearchUI();
 window.addEventListener('hashchange', render);
 
 onAuthStateChanged(auth, async user => {
@@ -6844,7 +7133,10 @@ document.addEventListener('click', e => {
 
 /* ==================== ПЕРЕХОД К СТАТЬЕ ИЗ РЕЕСТРА ==================== */
 // codeType: 'УК' | 'АК' | 'ДК', fullCode: '6.1 ч.1', '17.6' и т.п.
-function goToLawArticle(codeType, fullCode) {
+let lawJumpToken = null;
+let lawJumpTimer = null;
+
+function goToLawArticle(codeType, fullCode, attempt = 0, token = null) {
   const DOC_MAP = { 'УК': 'uk', 'АК': 'ak', 'ДК': 'dk' };
   const docId = DOC_MAP[codeType];
   if (!docId) return toast('Кодекс не найден', 'err');
@@ -6854,16 +7146,26 @@ function goToLawArticle(codeType, fullCode) {
   if (!code) return;
 
   const targetHash = '#/doc/' + docId;
-  const isSame = location.hash === targetHash;
 
-  if (!isSame) location.hash = targetHash;
+  if (attempt === 0) {
+    // Новый запуск: отменяем прошлые попытки и уводим на нужный кодекс
+    token = {};
+    lawJumpToken = token;
+    clearTimeout(lawJumpTimer);
+    if (location.hash !== targetHash) location.hash = targetHash;
+  } else if (token !== lawJumpToken) {
+    return; // этот запуск уже устарел (был новый клик)
+  }
 
-  // После смены роутера — ищем статью
-  setTimeout(() => {
+  lawJumpTimer = setTimeout(() => {
+    if (token !== lawJumpToken) return;
+    // Пользователь ушёл на другую страницу — НЕ возвращаем его силой в кодекс
+    if (location.hash !== targetHash) return;
+
     const articles = document.querySelectorAll('.doc-body .doc-article[data-search-idx]');
     if (!articles.length) {
-      // Возможно, ещё не отрисовалось — повторим
-      setTimeout(() => goToLawArticle(codeType, fullCode), 200);
+      // документ ещё не отрисовался — пробуем ещё, но не бесконечно
+      if (attempt < 15) goToLawArticle(codeType, fullCode, attempt + 1, token);
       return;
     }
 
@@ -6881,22 +7183,8 @@ function goToLawArticle(codeType, fullCode) {
       return toast('Статья не найдена в документе', 'err');
     }
 
-    const topbar = document.querySelector('.topbar');
-    const offset = (topbar?.offsetHeight || 70) + 16;
-    const rect = found.getBoundingClientRect();
-    const targetY = window.scrollY + rect.top - offset;
-
-    window.scrollTo({ top: Math.max(0, targetY), behavior: 'smooth' });
-
-    const startHighlight = () => {
-      found.classList.add('search-highlight');
-      setTimeout(() => found.classList.remove('search-highlight'), 2000);
-    };
-    if ('onscrollend' in window) {
-      window.addEventListener('scrollend', startHighlight, { once: true });
-    } else {
-      setTimeout(startHighlight, 2500);
-    }
+    scrollToEl(found, 30);
+    flashHighlight(found, 3200);
   }, 150);
 }
 
@@ -7254,7 +7542,8 @@ function subscribeVacations() {
     snap => {
       cachedVacations = [];
       snap.forEach(d => cachedVacations.push({ id: d.id, ...d.data() }));
-      if (location.hash === '#/staff') render();
+      // В Кадрах — перерисовываем список заявок; в профиле — блок статуса заявки
+      if (location.hash === '#/staff' || location.hash.startsWith('#/profile/')) render();
     },
     err => {
       if (err?.code === 'permission-denied') return;
