@@ -36,11 +36,14 @@ import {
   REPORT_TAGS,
   CAN_PIN_REPORTS_FROM_LEVEL, CAN_UNPIN_ANY_FROM_LEVEL
 } from './data.js';
+import { setPreloaderStage, initPreloaderFX, hidePreloader } from './js/preloader.js';
+import { TRANSLIT, translit, nickToEmail, escapeHtml, fmtDate, translateErr } from './js/utils.js';
 
 /* ==================== ИНИЦИАЛИЗАЦИЯ ==================== */
 const fbApp = initializeApp(firebaseConfig);
 const auth = getAuth(fbApp);
 const db = getFirestore(fbApp);
+setPreloaderStage('Подключение к базе данных…', 1);
 
 /* ==================== СОСТОЯНИЕ ==================== */
 let currentUser = null;
@@ -991,47 +994,7 @@ function renderDraftIndicator(key) {
   return ''; // Теперь показываем глобальный плавающий индикатор
 }
 
-/* ==================== УТИЛИТЫ ==================== */
-const TRANSLIT = {
-  'а':'a','б':'b','в':'v','г':'g','д':'d','е':'e','ё':'e','ж':'zh','з':'z',
-  'и':'i','й':'y','к':'k','л':'l','м':'m','н':'n','о':'o','п':'p','р':'r',
-  'с':'s','т':'t','у':'u','ф':'f','х':'h','ц':'ts','ч':'ch','ш':'sh','щ':'sch',
-  'ъ':'','ы':'y','ь':'','э':'e','ю':'yu','я':'ya',
-  'А':'A','Б':'B','В':'V','Г':'G','Д':'D','Е':'E','Ё':'E','Ж':'Zh','З':'Z',
-  'И':'I','Й':'Y','К':'K','Л':'L','М':'M','Н':'N','О':'O','П':'P','Р':'R',
-  'С':'S','Т':'T','У':'U','Ф':'F','Х':'H','Ц':'Ts','Ч':'Ch','Ш':'Sh','Щ':'Sch',
-  'Ъ':'','Ы':'Y','Ь':'','Э':'E','Ю':'Yu','Я':'Ya'
-};
-function translit(str) {
-  return str.split('').map(ch => TRANSLIT[ch] !== undefined ? TRANSLIT[ch] : ch).join('');
-}
-function nickToEmail(nick) {
-  const lat = translit(nick).toLowerCase().replace(/\s+/g,'_').replace(/[^a-z0-9_]/g,'').slice(0,40);
-  return lat + '@ppd.local';
-}
-function escapeHtml(str) {
-  return String(str ?? '').replace(/[&<>"']/g, c => (
-    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
-  ));
-}
-function fmtDate(ts) {
-  if (!ts) return '—';
-  const d = ts.toDate ? ts.toDate() : new Date(ts);
-  return d.toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
-}
-function translateErr(code) {
-  const map = {
-    'auth/email-already-in-use':'Этот ник уже занят',
-    'auth/invalid-credential':'Неверный ник или пароль',
-    'auth/wrong-password':'Неверный пароль',
-    'auth/user-not-found':'Такого пользователя нет',
-    'auth/weak-password':'Пароль слишком простой',
-    'auth/invalid-email':'Ник содержит недопустимые символы',
-    'auth/network-request-failed':'Нет соединения с интернетом',
-    'auth/too-many-requests':'Слишком много попыток, подожди'
-  };
-  return map[code] || ('Ошибка: ' + code);
-}
+/* ==================== УТИЛИТЫ (см. js/utils.js) ==================== */
 function toast(msg, type='ok') {
   const el = document.createElement('div');
   el.className = 'toast ' + type;
@@ -1332,16 +1295,6 @@ function openModal(html, onMount) {
   if (onMount) onMount(overlay, close);
   return close;
 }
-function hidePreloader(statusText) {
-  const el = document.getElementById('preloader');
-  if (!el) return;
-  const st = document.getElementById('preloaderStatus');
-  if (st && statusText) st.textContent = statusText;
-  setTimeout(() => {
-    el.classList.add('fade-out');
-    setTimeout(() => el.remove(), 500);
-  }, 300);
-}
 function genCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let s = 'PPD-';
@@ -1491,6 +1444,93 @@ async function loadProfile(uid) {
   return snap.exists() ? { uid, ...snap.data() } : null;
 }
 
+/* ==================== ЖИВОЕ ОБНОВЛЕНИЕ ЭКРАНА ==================== */
+// При живой перерисовке не прыгаем в начало страницы
+let keepScrollOnRender = false;
+
+// Перерисовывает открытый раздел, когда в базе что-то изменилось.
+// Не мешает вводу (открытые окна, поля ввода) и «рабочим» экранам (сдача теста, редактор).
+function liveRefresh() {
+  if (!currentProfile) return;
+  const appEl = document.getElementById('appScreen');
+  if (!appEl || appEl.classList.contains('hidden')) return;
+  if (document.querySelector('.modal-overlay')) return;
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return;
+  const h = location.hash || '#/home';
+  const safe =
+    h === '#/home' ||
+    h === '#/dashboard' ||
+    h === '#/staff' ||
+    h === '#/announcements' ||
+    h === '#/invites' ||
+    h === '#/passwords' ||
+    h === '#/tests' ||
+    h === '#/test-results' ||
+    h.startsWith('#/registry') ||
+    h.startsWith('#/profile/') ||
+    h.startsWith('#/test-history/');
+  if (!safe) return;
+  keepScrollOnRender = true;
+  try { render(); } finally { keepScrollOnRender = false; }
+}
+
+// Подписки, зависящие от прав профиля. Вызываются при входе и повторно —
+// если звание/роль изменили (повышение, понижение, смена роли).
+function applySubscriptions(profile) {
+  const canReadStaffData = isPolice(profile) || canReview(profile) || canManageStaff(profile);
+  if (canReadStaffData) subscribeUsers();
+  if (canManageStaff(profile)) subscribeInvites();
+  if (canResetPasswords(profile)) subscribeResets();
+  if (isPolice(profile) || canReview(profile) || canManageStaff(profile)) {
+    subscribeDetentions();
+    subscribeFines();
+    subscribeReportsGlobal();     // нужен и для «Главной» (мои отчёты за 7 дней), и для дашборда
+  }
+  if (canManageStaff(profile)) {
+    subscribeDashboardConfig();
+  }
+  if (isPolice(profile) || canReview(profile) || canManageStaff(profile)) {
+    subscribeAnnouncements();
+    subscribeVacations();
+  }
+  subscribeTests();
+  subscribeTestResults();
+  if (canReadStaffData) subscribePromotionConfig();
+}
+
+// Живая подписка на собственный профиль: звание, выговоры, статус, ник
+// обновляются без перезагрузки; если уволили — сразу выходит.
+let ownProfileUnsub = null;
+function subscribeOwnProfile() {
+  if (ownProfileUnsub) { ownProfileUnsub(); ownProfileUnsub = null; }
+  if (!currentUser) return;
+  ownProfileUnsub = onSnapshot(doc(db, 'users', currentUser.uid), snap => {
+    if (!snap.exists()) return;
+    const fresh = { uid: currentUser.uid, ...snap.data() };
+    const prev = currentProfile || {};
+    const rankChanged = prev.rank !== fresh.rank;
+    currentProfile = fresh;
+    if (fresh.status === 'fired' && prev.status !== 'fired') {
+      alert('Вы уволены из фракции.');
+      signOut(auth);
+      return;
+    }
+    const nickEl = document.getElementById('userNick');
+    const rankEl = document.getElementById('userRank');
+    if (nickEl) nickEl.textContent = fresh.nickname || '';
+    if (rankEl) rankEl.textContent = fresh.rank || '';
+    if (rankChanged) {
+      buildNav();
+      applySubscriptions(fresh);
+    }
+    liveRefresh();
+  }, err => {
+    if (err?.code === 'permission-denied') return;
+    console.warn('profile listener:', err);
+  });
+}
+
 /* ==================== РЕАЛТАЙМ ==================== */
 function subscribeUsers() {
   if (usersUnsub) usersUnsub();
@@ -1500,7 +1540,7 @@ function subscribeUsers() {
       cachedUsers = [];
       snap.forEach(d => cachedUsers.push({ uid: d.id, ...d.data() }));
       cachedUsers.sort((a,b) => lvl(b.rank) - lvl(a.rank));
-      if (['#/staff','#/reports'].includes(location.hash)) render();
+      if (['#/staff','#/reports'].includes(location.hash)) render(); else liveRefresh();
     },
     err => {
       if (err?.code === 'permission-denied') return;
@@ -1514,7 +1554,7 @@ function subscribeInvites() {
     cachedInvites = [];
     snap.forEach(d => cachedInvites.push({ id: d.id, ...d.data() }));
     cachedInvites.sort((a,b) => (b.createdAt?.seconds||0) - (a.createdAt?.seconds||0));
-    if (location.hash === '#/invites') render();
+    if (location.hash === '#/invites') render(); else liveRefresh();
   });
 }
 function subscribeReportsGlobal() {
@@ -1524,7 +1564,7 @@ function subscribeReportsGlobal() {
     snap => {
       cachedReports = [];
       snap.forEach(d => cachedReports.push({ id: d.id, ...d.data() }));
-      if (location.hash === '#/dashboard') render();
+      if (location.hash === '#/dashboard') render(); else liveRefresh();
     }
   );
 }
@@ -1533,7 +1573,7 @@ function subscribeDashboardConfig() {
   if (dashboardConfigUnsub) dashboardConfigUnsub();
   dashboardConfigUnsub = onSnapshot(doc(db,'config','dashboard'), snap => {
     dashboardConfig = snap.exists() ? snap.data() : { lastClearAt: null };
-    if (location.hash === '#/dashboard') render();
+    if (location.hash === '#/dashboard') render(); else liveRefresh();
   });
 }
 
@@ -1563,6 +1603,8 @@ function subscribeTests() {
         h.startsWith('#/test-result/')
       ) {
         render();
+      } else {
+        liveRefresh();
       }
     },
     err => {
@@ -1583,7 +1625,7 @@ function subscribePromotionConfig() {
       } else {
         promotionRules = defaultPromotionRules();
       }
-      if (location.hash === '#/staff') render();
+      if (location.hash === '#/staff') render(); else liveRefresh();
     },
     err => {
       if (err?.code === 'permission-denied') return;
@@ -1606,7 +1648,7 @@ function subscribeTestResults() {
     snap => {
       cachedTestResults = [];
       snap.forEach(d => cachedTestResults.push({ id: d.id, ...d.data() }));
-      if (location.hash.startsWith('#/test-results')) render();
+      if (location.hash.startsWith('#/test-results')) render(); else liveRefresh();
     },
     err => {
       if (err?.code === 'permission-denied') return;
@@ -2326,7 +2368,7 @@ function subscribeResets() {
       cachedResets = [];
       snap.forEach(d => cachedResets.push({ id: d.id, ...d.data() }));
       cachedResets.sort((a,b) => (b.createdAt?.seconds||0) - (a.createdAt?.seconds||0));
-      if (location.hash === '#/passwords') render();
+      if (location.hash === '#/passwords') render(); else liveRefresh();
     },
     err => {
       if (err?.code === 'permission-denied') return;
@@ -2485,7 +2527,7 @@ function subscribeDetentions() {
     snap => {
       cachedDetentions = [];
       snap.forEach(d => cachedDetentions.push({ id: d.id, ...d.data() }));
-      if (location.hash.startsWith('#/registry/detentions')) render();
+      if (location.hash.startsWith('#/registry/detentions')) render(); else liveRefresh();
     },
     err => {
       if (err?.code === 'permission-denied') return;
@@ -2501,7 +2543,7 @@ function subscribeFines() {
     snap => {
       cachedFines = [];
       snap.forEach(d => cachedFines.push({ id: d.id, ...d.data() }));
-      if (location.hash.startsWith('#/registry/fines')) render();
+      if (location.hash.startsWith('#/registry/fines')) render(); else liveRefresh();
     },
     err => {
       if (err?.code === 'permission-denied') return;
@@ -6711,7 +6753,7 @@ function render() {
       pendingScrollDocId    = null;
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  } else {
+  } else if (!keepScrollOnRender) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 }
@@ -6742,11 +6784,13 @@ document.getElementById('login-pass').addEventListener('keydown', e => { if (e.k
 document.getElementById('reg-pass').addEventListener('keydown', e => { if (e.key === 'Enter') doRegister(); });
 document.getElementById('globalSearch').addEventListener('input', e => globalSearch(e.target.value));
 initSearchUI();
+initPreloaderFX();
 window.addEventListener('hashchange', render);
 
 onAuthStateChanged(auth, async user => {
   if (user) {
     currentUser = user;
+    setPreloaderStage('Проверка профиля…', 2);
     let profile = null;
     try {
       profile = await loadProfile(user.uid);
@@ -6816,6 +6860,7 @@ onAuthStateChanged(auth, async user => {
       return;
     }
     currentProfile = profile;
+    setPreloaderStage('Загрузка данных…', 3);
 
     // Проверяем, не истёк ли отпуск — если да, автоматически возвращаем в строй
     await checkExpiredVacation(profile);
@@ -6849,31 +6894,10 @@ onAuthStateChanged(auth, async user => {
     buildNav();
     // Гражданский по правилам читает только тесты и свои результаты,
     // кадры/отчёты/конфиг ему недоступны — не подписываемся
-    const canReadStaffData = isPolice(profile) || canReview(profile) || canManageStaff(profile);
-    if (canReadStaffData) subscribeUsers();
-    if (canManageStaff(profile)) subscribeInvites();
-    if (canResetPasswords(profile)) subscribeResets();
-    if (isPolice(profile) || canReview(profile) || canManageStaff(profile)) {
-      subscribeDetentions();
-      subscribeFines();
-    }
-    if (canManageStaff(profile)) {
-      subscribeReportsGlobal();
-      subscribeDashboardConfig();
-    }
-    if (isPolice(profile) || canReview(profile) || canManageStaff(profile)) {
-      subscribeAnnouncements();
-    }
-    // Отпуска — видны всем полицейским и руководству
-    if (isPolice(profile) || canReview(profile) || canManageStaff(profile)) {
-      subscribeVacations();
-    }
-    // Тесты — подписка для всех авторизованных
-    subscribeTests();
-    // Результаты — подписка для ВСЕХ, чтобы каждый видел свой результат
-    subscribeTestResults();
-    // Чек-листы повышения — видны всем, кто может видеть кадры
-    if (canReadStaffData) subscribePromotionConfig();
+    // Подписки по правам профиля (повторно сработают, если звание/роль изменят)
+    applySubscriptions(profile);
+    // Живое обновление собственного профиля (звание, выговоры, статус, ник)
+    subscribeOwnProfile();
     render();
     hidePreloader('Добро пожаловать');
 
@@ -6888,6 +6912,7 @@ onAuthStateChanged(auth, async user => {
   } else {
     currentUser = null; currentProfile = null;
     if (usersUnsub) { usersUnsub(); usersUnsub = null; }
+    if (ownProfileUnsub) { ownProfileUnsub(); ownProfileUnsub = null; }
     if (vacationCheckInterval) { clearInterval(vacationCheckInterval); vacationCheckInterval = null; }
     annInitialLoadDone = false;
     if (reportsUnsub) { reportsUnsub(); reportsUnsub = null; }
@@ -7543,7 +7568,7 @@ function subscribeVacations() {
       cachedVacations = [];
       snap.forEach(d => cachedVacations.push({ id: d.id, ...d.data() }));
       // В Кадрах — перерисовываем список заявок; в профиле — блок статуса заявки
-      if (location.hash === '#/staff' || location.hash.startsWith('#/profile/')) render();
+      if (location.hash === '#/staff' || location.hash.startsWith('#/profile/')) render(); else liveRefresh();
     },
     err => {
       if (err?.code === 'permission-denied') return;
