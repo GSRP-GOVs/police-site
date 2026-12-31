@@ -1452,6 +1452,7 @@ let keepScrollOnRender = false;
 // Не мешает вводу (открытые окна, поля ввода) и «рабочим» экранам (сдача теста, редактор).
 function liveRefresh() {
   if (!currentProfile) return;
+  if (currentSearchState) return;   // открыты результаты поиска — не сбиваем их
   const appEl = document.getElementById('appScreen');
   if (!appEl || appEl.classList.contains('hidden')) return;
   if (document.querySelector('.modal-overlay')) return;
@@ -3110,148 +3111,273 @@ function buildNav() {
 }
 
 /* ==================== ОТРИСОВКА ==================== */
-function renderHome() {
-  const warnings = currentProfile.warnings || [];
-  const p = currentProfile;
+function pluralRu(n, one, few, many) {
+  const a = Math.abs(n) % 100, b = a % 10;
+  if (a > 10 && a < 20) return many;
+  if (b > 1 && b < 5) return few;
+  if (b === 1) return one;
+  return many;
+}
 
-  // Считаем статистику за последние 7 дней
-  const now = Date.now();
-  const weekAgo = now - 7 * 24 * 3600 * 1000;
+/* ==================== ГЛАВНАЯ ==================== */
+function renderHome() {
+  const p = currentProfile;
+  if (!p) return '';
+  const uid = currentUser?.uid;
+  const warnings = p.warnings || [];
+
   const toMs = r => {
     const t = r.createdAt;
     return t?.toDate ? t.toDate().getTime() : new Date(t || 0).getTime();
   };
   const isMine = r => {
-    if (r.authorUid === currentUser?.uid) return true;
-    if (Array.isArray(r.partnerUids) && r.partnerUids.includes(currentUser?.uid)) return true;
+    if (r.authorUid === uid) return true;
+    if (Array.isArray(r.partnerUids) && r.partnerUids.includes(uid)) return true;
     return false;
   };
 
-  const myReports    = cachedReports.filter(r => isMine(r) && toMs(r) >= weekAgo).length;
-  const myDetentions = cachedDetentions.filter(r => isMine(r) && toMs(r) >= weekAgo).length;
-  const myFines      = cachedFines.filter(r => isMine(r) && toMs(r) >= weekAgo).length;
+  const canReports   = isPolice(p) || canReview(p);
+  const canRegistry  = isPolice(p) || canReview(p) || canManageStaff(p);
+  const canAnn       = isPolice(p) || canReview(p) || canManageStaff(p);
+  const canVacManage = lvl(p.rank) >= 13 || ['Губернатор', 'Администратор', 'Старший администратор', 'РП-Куратор'].includes(p.rank);
 
+  // ---- дата ----
+  let dateStr = '';
+  try {
+    dateStr = new Date().toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).replace(' г.', '');
+    dateStr = dateStr.charAt(0).toUpperCase() + dateStr.slice(1);
+  } catch (e) { dateStr = ''; }
+
+  // ---- бейджи ----
+  let statusBadge = '<span class="hm-badge hm-on">● На службе</span>';
+  if (p.status === 'vacation') {
+    let until = '';
+    if (p.vacationTo) {
+      const d = new Date(p.vacationTo);
+      if (!isNaN(d.getTime())) until = ' до ' + d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
+    }
+    statusBadge = `<span class="hm-badge hm-vac">🌴 В отпуске${until}</span>`;
+  }
+  const warnBadge = warnings.length
+    ? `<span class="hm-badge hm-warn">⚠ Выговоров: ${warnings.length}</span>`
+    : `<span class="hm-badge hm-clean">✓ Выговоров нет</span>`;
+
+  // ---- поиск ----
+  const hints = ['ук 6.2', 'дк 9.5', 'штраф 500', 'капты', 'статья 9.5'];
+  const hintsHtml = hints.map(h => `<button type="button" class="hm-hint">${h}</button>`).join('');
+
+  // ---- быстрые действия ----
+  const q = [];
+  if (canReports) q.push(['hm-q-primary', '📝', 'Сдать отчёт', 'новый рапорт', '#/reports']);
+  if (canRegistry) {
+    q.push(['', '📋', 'Задержание', 'внести в реестр', '#/registry/detentions']);
+    q.push(['', '💰', 'Штраф', 'выписать', '#/registry/fines']);
+    q.push(['', '⚖️', 'Реестр', 'задержания и штрафы', '#/registry']);
+  }
+  q.push(['', '🎓', 'Тесты', 'проверь знания', '#/tests']);
+  if (canViewStaff(p)) q.push(['', '👮', 'Кадры', 'состав фракции', '#/staff']);
+  if (canViewDashboard(p)) q.push(['', '📊', 'Дашборд', 'статистика', '#/dashboard']);
+  if (canAnn) q.push(['', '📢', 'Объявления', 'все новости', '#/announcements']);
+  if (canManageStaff(p)) q.push(['', '🔑', 'Приглашения', 'коды для новичков', '#/invites']);
+  if (canResetPasswords(p)) q.push(['', '🔐', 'Сброс паролей', 'запросы', '#/passwords']);
+  const quickHtml = q.map(([cls, ico, t, s, href]) =>
+    `<div class="hm-q ${cls}" onclick="location.hash='${href}'"><div class="hm-qi">${ico}</div><div>${t}<small>${s}</small></div></div>`
+  ).join('');
+
+  // ---- показатели за 7 дней ----
   const showStats = isPolice(p) || canReview(p) || canManageStaff(p);
-
-  // Собираем карточки по тем же правилам, что и меню
-  const cards = [];
-
-  // Общие — для всех
-  cards.push(`
-    <div class="card" onclick="location.hash='#/doc/ustav'">
-      <h4>📕 Устав</h4><p>Права и обязанности сотрудников.</p>
-    </div>
-    <div class="card" onclick="location.hash='#/doc/uk'">
-      <h4>⚖️ Уголовный Кодекс</h4><p>Преступления и наказания.</p>
-    </div>
-  `);
-
-  // Тесты — всем
-  cards.push(`
-    <div class="card" onclick="location.hash='#/tests'">
-      <h4>🎓 Тесты</h4><p>Проверь знание устава.</p>
-    </div>
-  `);
-
-  // Отчёты — полиции и тем, кто может проверять
-  if (isPolice(p) || canReview(p)) {
-    cards.push(`
-      <div class="card" onclick="location.hash='#/reports'">
-        <h4>📝 Отчёты</h4><p>Сдать рапорт или просмотреть общие.</p>
-      </div>
-    `);
+  let kpiHtml = '';
+  if (showStats) {
+    const dayMs = 24 * 3600 * 1000;
+    const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
+    const days = [];
+    for (let i = 6; i >= 0; i--) days.push(new Date(startOfToday.getTime() - i * dayMs));
+    const wd = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+    const buckets = arr => {
+      const b = new Array(7).fill(0);
+      arr.forEach(r => {
+        if (!isMine(r)) return;
+        const ms = toMs(r);
+        for (let i = 0; i < 7; i++) {
+          if (ms >= days[i].getTime() && ms < days[i].getTime() + dayMs) { b[i]++; break; }
+        }
+      });
+      return b;
+    };
+    const kpiCard = (title, ico, href, arr) => {
+      const b = buckets(arr);
+      const total = b.reduce((a, c) => a + c, 0);
+      const max = Math.max(1, ...b);
+      const bars = b.map((v, i) => {
+        const h = v === 0 ? 6 : Math.max(14, Math.round(v / max * 100));
+        return `<span class="${v === max && v > 0 ? 'hm-hi' : ''}" style="height:${h}%" title="${wd[days[i].getDay()]}: ${v}"></span>`;
+      }).join('');
+      const labels = days.map(d => `<span>${wd[d.getDay()]}</span>`).join('');
+      return `<div class="hm-k" onclick="location.hash='${href}'" title="За 7 дней: ${total}">
+        <div class="hm-k-top"><div><div class="hm-k-num">${total}</div><div class="hm-k-lbl">${title}</div></div><div class="hm-k-ico">${ico}</div></div>
+        <div class="hm-k-bars">${bars}</div>
+        <div class="hm-k-days">${labels}</div>
+      </div>`;
+    };
+    kpiHtml = `<div class="hm-sect"><h2>Мои показатели · 7 дней</h2>${canRegistry ? `<a onclick="location.hash='#/registry'">Открыть реестр →</a>` : ''}</div>
+      <div class="hm-kpi">
+        ${kpiCard('Отчётов', '📝', '#/reports', cachedReports)}
+        ${kpiCard('Задержаний', '📋', '#/registry/detentions', cachedDetentions)}
+        ${kpiCard('Штрафов', '💰', '#/registry/fines', cachedFines)}
+      </div>`;
   }
 
-  // Кадры — полиции, начальству и Правительству/Администрации (просмотр)
-  if (canViewStaff(p)) {
-    cards.push(`
-      <div class="card" onclick="location.hash='#/staff'">
-        <h4>👮 Кадры</h4><p>Состав фракции${canManageStaff(p) ? ' и управление' : ''}.</p>
-      </div>
-    `);
+  // ---- требует внимания ----
+  const todo = [];
+  if (canReview(p)) {
+    const n = cachedReports.filter(r => r.status !== 'accepted' && r.status !== 'rejected' && r.authorUid !== uid).length;
+    if (n) todo.push(`<div class="hm-t" onclick="location.hash='#/reports'"><b>${n}</b><span>${n} ${pluralRu(n, 'отчёт ждёт', 'отчёта ждут', 'отчётов ждут')} проверки<em>нажми, чтобы открыть отчёты</em></span></div>`);
   }
-
-  // Приглашения
-  if (canManageStaff(p)) {
-    cards.push(`
-      <div class="card" onclick="location.hash='#/invites'">
-        <h4>🔑 Приглашения</h4><p>Коды для регистрации новичков.</p>
-      </div>
-    `);
+  if (canVacManage) {
+    const n = cachedVacations.filter(v => v.status === 'pending').length;
+    if (n) todo.push(`<div class="hm-t" onclick="location.hash='#/staff'"><b>${n}</b><span>${n} ${pluralRu(n, 'заявка на отпуск', 'заявки на отпуск', 'заявок на отпуск')} на рассмотрении<em>открыть кадры</em></span></div>`);
   }
-
-  // Сброс паролей
   if (canResetPasswords(p)) {
-    cards.push(`
-      <div class="card" onclick="location.hash='#/passwords'">
-        <h4>🔐 Сброс паролей</h4><p>Запросы на восстановление доступа.</p>
+    const n = cachedResets.filter(r => r.status === 'pending').length;
+    if (n) todo.push(`<div class="hm-t" onclick="location.hash='#/passwords'"><b>${n}</b><span>${n} ${pluralRu(n, 'запрос на сброс пароля', 'запроса на сброс пароля', 'запросов на сброс пароля')}<em>открыть сброс паролей</em></span></div>`);
+  }
+  if (uid) {
+    const mine = cachedVacations.find(v => v.userId === uid && v.status === 'pending');
+    if (mine) {
+      const span = [mine.fromDate, mine.toDate].filter(Boolean).join(' — ');
+      todo.push(`<div class="hm-t" onclick="location.hash='#/profile/${uid}'"><b>⏳</b><span>Твоя заявка на отпуск на рассмотрении${span ? `<em>${escapeHtml(span)}</em>` : ''}</span></div>`);
+    }
+  }
+  const todoHtml = todo.length
+    ? `<div class="hm-sect"><h2>Требует внимания</h2></div><div class="hm-todo">${todo.join('')}</div>`
+    : '';
+
+  // ---- дисциплина и выговоры ----
+  const a = analyzeWarnings(warnings);
+  const discHtml = a.riskLevel ? `
+    <div class="home-discipline home-discipline-${a.riskLevel === 'danger' ? 'danger' : a.riskLevel === 'warning' ? 'warning' : 'notice'}">
+      <div class="home-discipline-icon">${a.riskLevel === 'danger' ? '🚨' : a.riskLevel === 'warning' ? '⚠️' : '⚡'}</div>
+      <div class="home-discipline-body">
+        <div class="home-discipline-title">${escapeHtml(a.riskLabel)}</div>
+        <div class="home-discipline-meta">${escapeHtml(a.description)}</div>
       </div>
-    `);
+    </div>` : '';
+  const warnsHtml = warnings.length ? `
+    <div class="hm-warns">
+      <h3>⚠️ Выговоры (${warnings.length})</h3>
+      ${warnings.map(w => `
+        <div class="hm-warn-item" style="border-left-color:${WARNING_LEVELS[w.severity]?.color || '#888'}">
+          <div><strong>${WARNING_LEVELS[w.severity]?.label || w.severity}</strong> · от ${escapeHtml(w.from || '')} · ${fmtDate(w.date)}</div>
+          <div class="hm-warn-reason">${escapeHtml(w.reason || '')}</div>
+        </div>`).join('')}
+    </div>` : '';
+
+  // ---- объявления ----
+  let annHtml = '';
+  if (canAnn && cachedAnnouncements.length) {
+    const unread = hasUnreadAnnouncements();
+    annHtml = `<div class="hm-panel">
+      <div class="hm-panel-head"><h3>📢 Объявления</h3><a onclick="location.hash='#/announcements'">Все объявления →</a></div>
+      ${cachedAnnouncements.slice(0, 3).map((an, i) => {
+        const txt = String(an.text || '').replace(/\[\[[^\]]+\]\]/g, '').replace(/\s+/g, ' ').trim();
+        return `<div class="hm-ann" onclick="location.hash='#/announcements'">
+          <div class="hm-ann-head"><span class="hm-ann-title">${escapeHtml(an.title || 'Без названия')}</span>${i === 0 && unread ? '<span class="hm-ann-new">НОВОЕ</span>' : ''}<span class="hm-ann-date">${fmtDate(an.createdAt)}</span></div>
+          ${txt ? `<div class="hm-ann-text">${escapeHtml(txt.slice(0, 150))}${txt.length > 150 ? '…' : ''}</div>` : ''}
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  // ---- документы ----
+  const docIds = ['ustav', 'uk', 'ak', 'pk', 'dk', 'constitution', 'caps', 'pvp'];
+  const docIco = { ustav: '📕', uk: '⚖️', ak: '📘', pk: '📗', dk: '🚦', constitution: '📜', caps: '🏰', pvp: '🛡️' };
+  const docLinks = docIds.map(id => DOCS.find(d => d.id === id)).filter(Boolean);
+  const docsHtml = `<div class="hm-panel">
+    <div class="hm-panel-head"><h3>📄 Документы</h3><span class="hm-panel-count">${DOCS.length} шт.</span></div>
+    <div class="hm-docs">
+      ${docLinks.map(d => `<a class="hm-dlink" onclick="location.hash='#/doc/${d.id}'"><i>${docIco[d.id] || '📄'}</i>${escapeHtml(d.title)}</a>`).join('')}
+    </div>
+  </div>`;
+
+  // ---- последние действия (для руководства) ----
+  let eventsHtml = '';
+  if (canReview(p) || canManageStaff(p)) {
+    const ev = [];
+    cachedReports.forEach(r => ev.push({ ico: '📝', txt: 'Отчёт', nick: r.authorNick || '', ts: toMs(r), href: '#/reports' }));
+    cachedDetentions.forEach(r => ev.push({ ico: '📋', txt: 'Задержание', nick: r.authorNick || '', ts: toMs(r), href: '#/registry/detentions' }));
+    cachedFines.forEach(r => ev.push({ ico: '💰', txt: 'Штраф', nick: r.authorNick || '', ts: toMs(r), href: '#/registry/fines' }));
+    ev.sort((x, y) => y.ts - x.ts);
+    const top = ev.slice(0, 4);
+    if (top.length) eventsHtml = `<div class="hm-panel">
+      <div class="hm-panel-head"><h3>🕒 Последние действия</h3>${canViewDashboard(p) ? `<a onclick="location.hash='#/dashboard'">Дашборд →</a>` : ''}</div>
+      ${top.map(e => `<div class="hm-ann hm-ev" onclick="location.hash='${e.href}'">
+        <div class="hm-ann-head"><span class="hm-ann-title">${e.ico} ${escapeHtml(e.txt)}${e.nick ? ' · ' + escapeHtml(e.nick) : ''}</span><span class="hm-ann-date">${e.ts ? fmtDate(e.ts) : ''}</span></div>
+      </div>`).join('')}
+    </div>`;
+  }
+
+  // ---- подключаем поиск на главной ----
+  setTimeout(() => {
+    const inp = document.getElementById('hmSearch');
+    const btn = document.getElementById('hmSearchBtn');
+    if (!inp || !btn) return;
+    const go = (q0) => {
+      const query = String(q0 != null ? q0 : inp.value).trim();
+      if (!query) { inp.focus(); return; }
+      const top = document.getElementById('globalSearch');
+      if (top) top.value = query;
+      globalSearch(query);
+    };
+    btn.addEventListener('click', () => go());
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    document.querySelectorAll('.hm-hint').forEach(h => h.addEventListener('click', () => go(h.textContent)));
+  }, 0);
+
+  // ---- сборка страницы ----
+  let bottom = '';
+  if (annHtml) {
+    bottom = `<div class="hm-cols"><div>${annHtml}</div><aside>${docsHtml}${eventsHtml}</aside></div>`;
+  } else if (eventsHtml) {
+    bottom = `<div class="hm-cols"><div>${docsHtml}</div><aside>${eventsHtml}</aside></div>`;
+  } else {
+    bottom = `<div class="hm-cols hm-cols-one">${docsHtml}</div>`;
   }
 
   return `
-    <h2>Добро пожаловать, ${escapeHtml(p.nickname)}</h2>
-    <p class="doc-meta">Твоя роль: <strong style="color:var(--accent)">${escapeHtml(p.rank)}</strong></p>
-
-    ${showStats ? `
-      <div class="home-stats">
-        <div class="home-stat-card" onclick="location.hash='#/reports'">
-          <div class="home-stat-icon">📝</div>
-          <div class="home-stat-body">
-            <div class="home-stat-num">${myReports}</div>
-            <div class="home-stat-lbl">Отчётов за 7 дней</div>
+  <div class="hm-page">
+    <section class="hm-hero">
+      <div class="hm-hero-in">
+        <div>
+          <div class="hm-date">${dateStr}</div>
+          <h1>Добро пожаловать, <b>${escapeHtml(p.nickname || '')}</b></h1>
+          <div class="hm-badges">
+            <span class="hm-badge hm-rank">★ ${escapeHtml(p.rank || '')}</span>
+            ${statusBadge}
+            ${warnBadge}
+            <span class="hm-badge hm-live"><i></i> данные обновляются сами</span>
           </div>
         </div>
-        <div class="home-stat-card" onclick="location.hash='#/registry/detentions'">
-          <div class="home-stat-icon">📋</div>
-          <div class="home-stat-body">
-            <div class="home-stat-num">${myDetentions}</div>
-            <div class="home-stat-lbl">Задержаний за 7 дней</div>
-          </div>
-        </div>
-        <div class="home-stat-card" onclick="location.hash='#/registry/fines'">
-          <div class="home-stat-icon">💰</div>
-          <div class="home-stat-body">
-            <div class="home-stat-num">${myFines}</div>
-            <div class="home-stat-lbl">Штрафов за 7 дней</div>
-          </div>
-        </div>
+        <img class="hm-emblem" src="logo.png" alt="">
       </div>
-    ` : ''}
 
-    ${(() => {
-      const a = analyzeWarnings(warnings);
-      if (!a.riskLevel) return '';
-      const cls = a.riskLevel === 'danger' ? 'danger' : a.riskLevel === 'warning' ? 'warning' : 'notice';
-      return `
-        <div class="home-discipline home-discipline-${cls}">
-          <div class="home-discipline-icon">
-            ${a.riskLevel === 'danger' ? '🚨' : a.riskLevel === 'warning' ? '⚠️' : '⚡'}
-          </div>
-          <div class="home-discipline-body">
-            <div class="home-discipline-title">${escapeHtml(a.riskLabel)}</div>
-            <div class="home-discipline-meta">${escapeHtml(a.description)}</div>
-          </div>
-        </div>
-      `;
-    })()}
-
-    ${warnings.length ? `
-      <div class="warnings-box">
-        <h3 style="color:var(--danger);margin-bottom:10px">⚠️ Выговоры (${warnings.length})</h3>
-        ${warnings.map(w => `
-          <div class="warning-item" style="border-left-color:${WARNING_LEVELS[w.severity]?.color || '#888'}">
-            <div><strong>${WARNING_LEVELS[w.severity]?.label || w.severity}</strong> · от ${escapeHtml(w.from)} · ${fmtDate(w.date)}</div>
-            <div style="color:var(--muted);margin-top:4px">${escapeHtml(w.reason)}</div>
-          </div>
-        `).join('')}
+      <div class="hm-search">
+        <span class="hm-search-ic">🔎</span>
+        <input id="hmSearch" type="text" placeholder="Найти закон, статью или штраф — например «ук 6.2» или «капт»" autocomplete="off">
+        <button type="button" id="hmSearchBtn">Найти</button>
       </div>
-    ` : ''}
+      <div class="hm-hints">${hintsHtml}</div>
+    </section>
 
-    <div class="cards">${cards.join('')}</div>
-  `;
+    <div class="hm-sect"><h2>Быстрые действия</h2></div>
+    <div class="hm-quick">${quickHtml}</div>
+
+    ${kpiHtml}
+    ${todoHtml}
+    ${discHtml}
+    ${warnsHtml}
+    ${bottom}
+  </div>`;
 }
-
 function renderDoc(id) {
   const d = DOCS.find(x => x.id === id);
   if (!d) return `<h2>Документ не найден</h2>`;
